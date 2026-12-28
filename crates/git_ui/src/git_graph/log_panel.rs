@@ -67,14 +67,16 @@ impl GitLogPanel {
         let focused = self.focus.contains_focused(window, cx);
         self.graph = id.filter(|_| self.active).map(|id| {
             cx.new(|cx| {
-                GitGraph::new(
+                let mut graph = GitGraph::new(
                     id,
                     self.store.clone(),
                     self.owner.clone(),
                     Some(LogSource::All),
                     window,
                     cx,
-                )
+                );
+                graph.enable_log_view(window, cx);
+                graph
             })
         });
         if focused {
@@ -106,7 +108,7 @@ impl Panel for GitLogPanel {
     }
     fn set_position(&mut self, _: DockPosition, _: &mut Window, _: &mut Context<Self>) {}
     fn default_size(&self, _: &Window, _: &App) -> Pixels {
-        px(300.)
+        px(340.)
     }
     fn icon(&self, _: &Window, _: &App) -> Option<IconName> {
         Some(IconName::IslandsVcs)
@@ -156,13 +158,20 @@ impl Render for GitLogPanel {
                     .px_2()
                     .gap_2()
                     .child(Label::new("Git").weight(gpui::FontWeight::SEMIBOLD))
-                    .child(Label::new("Log").color(Color::Accent))
+                    .child(
+                        h_flex()
+                            .h_full()
+                            .px_2()
+                            .border_b_2()
+                            .border_color(cx.theme().colors().text_accent)
+                            .child(Label::new("Log")),
+                    )
                     .child(div().min_w_0().flex_1().when_some(name, |row, name| {
                         row.child(Label::new(name).color(Color::Muted).truncate())
                     }))
                     .when(self.graph.is_some(), |row| {
                         row.child(
-                            IconButton::new("open-git-log-in-editor", IconName::ArrowUpRight)
+                            IconButton::new("open-git-log-in-editor", IconName::Plus)
                                 .tooltip(|_, cx| {
                                     Tooltip::for_action("Open Git Log in Editor", &Open, cx)
                                 })

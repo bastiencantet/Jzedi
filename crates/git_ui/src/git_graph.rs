@@ -1123,6 +1123,7 @@ impl GraphData {
 }
 
 mod log_panel;
+mod log_view;
 pub use log_panel::add_log_panel;
 
 pub fn init(cx: &mut App) {
@@ -1411,6 +1412,7 @@ struct DetailPanelCommitMessage {
 }
 
 pub struct GitGraph {
+    dock: Option<log_view::LogView>,
     focus_handle: FocusHandle,
     search_state: SearchState,
     graph_data: GraphData,
@@ -1450,6 +1452,9 @@ impl GitGraph {
         self.search_state.selected_index = None;
         self.search_state.state.next_state();
         self.context_menu = None;
+        if let Some(view) = &mut self.dock {
+            view.reload = true;
+        }
         cx.emit(ItemEvent::Edit);
         cx.notify();
     }
@@ -1632,6 +1637,7 @@ impl GitGraph {
         .detach();
 
         let mut this = GitGraph {
+            dock: None,
             focus_handle,
             git_store,
             search_state: SearchState {
@@ -1678,7 +1684,9 @@ impl GitGraph {
     ) {
         match event {
             RepositoryEvent::GraphEvent((source, order), event)
-                if source == &self.log_source && order == &self.log_order =>
+                if source == &self.log_source
+                    && order == &self.log_order
+                    && !self.has_custom_log() =>
             {
                 match event {
                     GitGraphEvent::FullyLoaded => {
@@ -1999,8 +2007,16 @@ impl GitGraph {
                                 .child(subject_label),
                         )
                         .into_any_element(),
-                    column_label(formatted_time.into()),
-                    column_label(author_name),
+                    column_label(if self.dock.is_some() {
+                        author_name.clone()
+                    } else {
+                        formatted_time.clone().into()
+                    }),
+                    column_label(if self.dock.is_some() {
+                        formatted_time.into()
+                    } else {
+                        author_name
+                    }),
                     column_label(short_sha.into()),
                 ]
             })
@@ -2169,7 +2185,11 @@ impl GitGraph {
 
     fn confirm_search(&mut self, _: &menu::Confirm, _window: &mut Window, cx: &mut Context<Self>) {
         let query = self.search_state.editor.read(cx).text(cx).into();
-        self.search(query, cx);
+        if self.dock.is_some() {
+            self.invalidate_state(cx);
+        } else {
+            self.search(query, cx);
+        }
     }
 
     fn activate_search_editor_if_focused(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2607,6 +2627,8 @@ impl GitGraph {
         let is_path_history = matches!(self.log_source, LogSource::Path(_));
         let columns: &[&str] = if is_path_history {
             &["Description", "Date", "Author", "Commit"]
+        } else if self.dock.is_some() {
+            &["Graph", "Description", "Author", "Date", "Commit"]
         } else {
             &["Graph", "Description", "Date", "Author", "Commit"]
         };
@@ -2889,16 +2911,20 @@ impl GitGraph {
             })
         });
 
-        let avatar = {
-            let author_email_for_avatar = if author_email.is_empty() {
-                None
-            } else {
-                Some(author_email.clone())
-            };
+        let avatar = if self.dock.is_none() {
+            Some({
+                let author_email_for_avatar = if author_email.is_empty() {
+                    None
+                } else {
+                    Some(author_email.clone())
+                };
 
-            CommitAvatar::new(&full_sha, author_email_for_avatar, remote.as_ref())
-                .size(px(32.))
-                .render(window, cx)
+                CommitAvatar::new(&full_sha, author_email_for_avatar, remote.as_ref())
+                    .size(px(32.))
+                    .render(window, cx)
+            })
+        } else {
+            None
         };
 
         let changed_files_count = self
@@ -2954,6 +2980,101 @@ impl GitGraph {
                 cx.notify();
             }));
 
+        let files = div()
+            .id("changed-files-container")
+            .flex_1()
+            .min_h_0()
+            .child({
+                let flat_entries = changed_file_entries;
+
+                let entry_count = if is_tree_view {
+                    tree_entries.len()
+                } else {
+                    flat_entries.len()
+                };
+                let commit_sha = full_sha.clone();
+                let repository = repository.downgrade();
+                let workspace = self.workspace.clone();
+                let git_graph = cx.weak_entity();
+                let indent_tree_entries = tree_entries.clone();
+
+                uniform_list(
+                    "changed-files-list",
+                    entry_count,
+                    move |range, _window, cx| {
+                        range
+                            .map(|ix| {
+                                if is_tree_view {
+                                    match &tree_entries[ix] {
+                                        ChangedFileTreeEntry::Directory(entry) => {
+                                            entry.render(ix, git_graph.clone(), cx)
+                                        }
+                                        ChangedFileTreeEntry::File(entry) => entry.entry.render(
+                                            ix,
+                                            entry.depth,
+                                            None,
+                                            commit_sha.clone(),
+                                            repository.clone(),
+                                            workspace.clone(),
+                                            cx,
+                                        ),
+                                    }
+                                } else {
+                                    let directory_label = (!flat_entries[ix].dir_path.is_empty())
+                                        .then(|| flat_entries[ix].dir_path.clone());
+                                    flat_entries[ix].render(
+                                        ix,
+                                        0,
+                                        directory_label,
+                                        commit_sha.clone(),
+                                        repository.clone(),
+                                        workspace.clone(),
+                                        cx,
+                                    )
+                                }
+                            })
+                            .collect()
+                    },
+                )
+                .when(is_tree_view, |list| {
+                    list.with_decoration(
+                        ui::indent_guides(px(TREE_INDENT), IndentGuideColors::panel(cx))
+                            .with_left_offset(ui::LIST_ITEM_INDENT_GUIDE_LEFT_OFFSET - px(2.))
+                            .with_compute_indents_fn(cx.entity(), move |_, range, _window, _cx| {
+                                range
+                                    .map(|ix| match indent_tree_entries.get(ix) {
+                                        Some(ChangedFileTreeEntry::Directory(entry)) => entry.depth,
+                                        Some(ChangedFileTreeEntry::File(entry)) => entry.depth,
+                                        None => 0,
+                                    })
+                                    .collect()
+                            }),
+                    )
+                })
+                .size_full()
+                .track_scroll(&self.changed_files_scroll_handle)
+            })
+            .vertical_scrollbar_for(&self.changed_files_scroll_handle, window, cx);
+        if self.dock.is_some() {
+            let timestamp = commit_timestamp.map(format_timestamp).unwrap_or_default();
+            let refs = ref_names
+                .iter()
+                .map(|name| name.as_ref())
+                .collect::<Vec<&str>>()
+                .join(", ");
+            return self.render_log_inspector(
+                files,
+                view_toggle,
+                changed_files_count,
+                full_sha,
+                author_name,
+                author_email,
+                timestamp,
+                refs,
+                window,
+                cx,
+            );
+        }
         v_flex()
             .min_w(px(300.))
             .h_full()
@@ -2982,7 +3103,7 @@ impl GitGraph {
                             .py_1()
                             .w_full()
                             .items_center()
-                            .child(avatar)
+                            .children(avatar)
                             .child(Label::new(author_name).mt_1p5())
                             .child(
                                 Label::new(date_string)
@@ -3180,99 +3301,7 @@ impl GitGraph {
                                 total_lines_removed,
                             )),
                     )
-                    .child(
-                        div()
-                            .id("changed-files-container")
-                            .flex_1()
-                            .min_h_0()
-                            .child({
-                                let flat_entries = changed_file_entries;
-
-                                let entry_count = if is_tree_view {
-                                    tree_entries.len()
-                                } else {
-                                    flat_entries.len()
-                                };
-                                let commit_sha = full_sha.clone();
-                                let repository = repository.downgrade();
-                                let workspace = self.workspace.clone();
-                                let git_graph = cx.weak_entity();
-                                let indent_tree_entries = tree_entries.clone();
-
-                                uniform_list(
-                                    "changed-files-list",
-                                    entry_count,
-                                    move |range, _window, cx| {
-                                        range
-                                            .map(|ix| {
-                                                if is_tree_view {
-                                                    match &tree_entries[ix] {
-                                                        ChangedFileTreeEntry::Directory(entry) => {
-                                                            entry.render(ix, git_graph.clone(), cx)
-                                                        }
-                                                        ChangedFileTreeEntry::File(entry) => {
-                                                            entry.entry.render(
-                                                                ix,
-                                                                entry.depth,
-                                                                None,
-                                                                commit_sha.clone(),
-                                                                repository.clone(),
-                                                                workspace.clone(),
-                                                                cx,
-                                                            )
-                                                        }
-                                                    }
-                                                } else {
-                                                    let directory_label = (!flat_entries[ix]
-                                                        .dir_path
-                                                        .is_empty())
-                                                    .then(|| flat_entries[ix].dir_path.clone());
-                                                    flat_entries[ix].render(
-                                                        ix,
-                                                        0,
-                                                        directory_label,
-                                                        commit_sha.clone(),
-                                                        repository.clone(),
-                                                        workspace.clone(),
-                                                        cx,
-                                                    )
-                                                }
-                                            })
-                                            .collect()
-                                    },
-                                )
-                                .when(is_tree_view, |list| {
-                                    list.with_decoration(
-                                        ui::indent_guides(
-                                            px(TREE_INDENT),
-                                            IndentGuideColors::panel(cx),
-                                        )
-                                        .with_left_offset(
-                                            ui::LIST_ITEM_INDENT_GUIDE_LEFT_OFFSET - px(2.),
-                                        )
-                                        .with_compute_indents_fn(
-                                            cx.entity(),
-                                            move |_, range, _window, _cx| {
-                                                range
-                                                    .map(|ix| match indent_tree_entries.get(ix) {
-                                                        Some(ChangedFileTreeEntry::Directory(
-                                                            entry,
-                                                        )) => entry.depth,
-                                                        Some(ChangedFileTreeEntry::File(entry)) => {
-                                                            entry.depth
-                                                        }
-                                                        None => 0,
-                                                    })
-                                                    .collect()
-                                            },
-                                        ),
-                                    )
-                                })
-                                .size_full()
-                                .track_scroll(&self.changed_files_scroll_handle)
-                            })
-                            .vertical_scrollbar_for(&self.changed_files_scroll_handle, window, cx),
-                    ),
+                    .child(files),
             )
             .child(Divider::horizontal())
             .child(
@@ -3755,7 +3784,12 @@ impl GitGraph {
                     .on_click(cx.listener(|this, event: &ClickEvent, _window, cx| {
                         if event.click_count() >= 2 {
                             this.commit_details_split_state.update(cx, |state, _| {
-                                state.on_double_click();
+                                if this.dock.is_some() {
+                                    state.visible_left_ratio = 0.7;
+                                    state.commit_ratio();
+                                } else {
+                                    state.on_double_click();
+                                }
                             });
                         }
                         cx.stop_propagation();
@@ -3825,13 +3859,33 @@ impl Render for GitGraph {
             self.search_state.state = QueryState::Empty;
             self.search(query, cx);
         }
-        let (commit_count, is_loading) = self.commit_count_and_loading_state(cx);
+        if self.dock.as_ref().is_some_and(|view| view.reload) {
+            self.reload_log(cx);
+        }
+        let (commit_count, is_loading) = if self.has_custom_log() {
+            (
+                self.graph_data.commits.len(),
+                self.dock.as_ref().is_some_and(|view| view.loading),
+            )
+        } else {
+            self.commit_count_and_loading_state(cx)
+        };
+        if self.dock.is_some()
+            && self.selected_entry_idx.is_none()
+            && !self.graph_data.commits.is_empty()
+        {
+            self.select_entry(0, ScrollStrategy::Top, cx);
+        }
 
-        let error = self.get_repository(cx).and_then(|repo| {
-            repo.read(cx)
-                .get_graph_data(self.log_source.clone(), self.log_order)
-                .and_then(|data| data.error.clone())
-        });
+        let error = if self.has_custom_log() {
+            self.dock.as_ref().and_then(|view| view.error.clone())
+        } else {
+            self.get_repository(cx).and_then(|repo| {
+                repo.read(cx)
+                    .get_graph_data(self.log_source.clone(), self.log_order)
+                    .and_then(|data| data.error.clone())
+            })
+        };
 
         let content = if commit_count == 0 {
             let message = if let Some(error) = &error {
@@ -3895,6 +3949,7 @@ impl Render for GitGraph {
                 .then(|| HistoryColumnMetrics::measure(window, cx));
             let columns = self.column_widths.clone();
             let graph_id = cx.entity_id();
+            let docked = self.dock.is_some();
 
             h_flex()
                 .size_full()
@@ -3905,84 +3960,91 @@ impl Render for GitGraph {
                         .size_full()
                         .flex()
                         .flex_col()
-                        .child(
-                            div()
-                                .on_children_prepainted(move |children, _, cx| {
-                                    let Some(header) = children.first() else {
-                                        return;
-                                    };
-                                    if header.size.width <= px(0.) {
-                                        return;
-                                    }
-                                    let widths = history_column_widths(
-                                        is_path_history,
-                                        header.size.width,
-                                        metrics,
-                                    );
-                                    if columns.read(cx).initial_widths().as_slice()
-                                        != widths.as_slice()
-                                        && columns.update(cx, |columns, _| {
-                                            columns.update_default_widths(widths)
-                                        })
-                                    {
-                                        cx.notify(graph_id);
-                                    }
-                                })
-                                .on_mouse_down(
-                                    MouseButton::Right,
-                                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                                        this.deploy_header_context_menu(event.position, window, cx);
-                                        cx.stop_propagation();
-                                    }),
-                                )
-                                .child(render_table_header(
-                                    if !is_path_history {
-                                        TableRow::from_vec(
-                                            vec![
-                                                Label::new("Graph")
-                                                    .color(Color::Muted)
-                                                    .truncate()
-                                                    .into_any_element(),
-                                                Label::new("Description")
-                                                    .color(Color::Muted)
-                                                    .into_any_element(),
-                                                Label::new("Date")
-                                                    .color(Color::Muted)
-                                                    .into_any_element(),
-                                                Label::new("Author")
-                                                    .color(Color::Muted)
-                                                    .into_any_element(),
-                                                Label::new("Commit")
-                                                    .color(Color::Muted)
-                                                    .into_any_element(),
-                                            ],
-                                            5,
-                                        )
-                                    } else {
-                                        TableRow::from_vec(
-                                            vec![
-                                                Label::new("Description")
-                                                    .color(Color::Muted)
-                                                    .into_any_element(),
-                                                Label::new("Date")
-                                                    .color(Color::Muted)
-                                                    .into_any_element(),
-                                                Label::new("Author")
-                                                    .color(Color::Muted)
-                                                    .into_any_element(),
-                                                Label::new("Commit")
-                                                    .color(Color::Muted)
-                                                    .into_any_element(),
-                                            ],
-                                            4,
-                                        )
-                                    },
-                                    header_context,
-                                    Some(header_resize_info),
-                                    Some(self.column_widths.entity_id()),
-                                    cx,
-                                )),
-                        )
+                        .when(docked, |area| area.child(self.render_log_filters(cx)))
+                        .when(!docked, |area| {
+                            area.child(
+                                div()
+                                    .on_children_prepainted(move |children, _, cx| {
+                                        let Some(header) = children.first() else {
+                                            return;
+                                        };
+                                        if header.size.width <= px(0.) {
+                                            return;
+                                        }
+                                        let widths = history_column_widths(
+                                            is_path_history,
+                                            header.size.width,
+                                            metrics,
+                                        );
+                                        if columns.read(cx).initial_widths().as_slice()
+                                            != widths.as_slice()
+                                            && columns.update(cx, |columns, _| {
+                                                columns.update_default_widths(widths)
+                                            })
+                                        {
+                                            cx.notify(graph_id);
+                                        }
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                            this.deploy_header_context_menu(
+                                                event.position,
+                                                window,
+                                                cx,
+                                            );
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(render_table_header(
+                                        if !is_path_history {
+                                            TableRow::from_vec(
+                                                vec![
+                                                    Label::new("Graph")
+                                                        .color(Color::Muted)
+                                                        .truncate()
+                                                        .into_any_element(),
+                                                    Label::new("Description")
+                                                        .color(Color::Muted)
+                                                        .into_any_element(),
+                                                    Label::new("Date")
+                                                        .color(Color::Muted)
+                                                        .into_any_element(),
+                                                    Label::new("Author")
+                                                        .color(Color::Muted)
+                                                        .into_any_element(),
+                                                    Label::new("Commit")
+                                                        .color(Color::Muted)
+                                                        .into_any_element(),
+                                                ],
+                                                5,
+                                            )
+                                        } else {
+                                            TableRow::from_vec(
+                                                vec![
+                                                    Label::new("Description")
+                                                        .color(Color::Muted)
+                                                        .into_any_element(),
+                                                    Label::new("Date")
+                                                        .color(Color::Muted)
+                                                        .into_any_element(),
+                                                    Label::new("Author")
+                                                        .color(Color::Muted)
+                                                        .into_any_element(),
+                                                    Label::new("Commit")
+                                                        .color(Color::Muted)
+                                                        .into_any_element(),
+                                                ],
+                                                4,
+                                            )
+                                        },
+                                        header_context,
+                                        Some(header_resize_info),
+                                        Some(self.column_widths.entity_id()),
+                                        cx,
+                                    )),
+                            )
+                        })
                         .child({
                             let row_height = Self::row_height(window, cx);
                             let selected_entry_idx = self.selected_entry_idx;
@@ -4225,16 +4287,22 @@ impl Render for GitGraph {
             }))
             .on_action(cx.listener(|this, _: &ToggleCaseSensitive, _window, cx| {
                 this.search_state.case_sensitive = !this.search_state.case_sensitive;
+                if this.dock.is_some() {
+                    this.invalidate_state(cx);
+                }
                 this.search_state.state.next_state();
                 cx.emit(ItemEvent::Edit);
                 cx.notify();
             }))
-            .child(
+            .child(if self.dock.is_some() {
+                self.render_log_layout(content, commit_count == 0, cx)
+            } else {
                 v_flex()
                     .size_full()
                     .child(self.render_search_bar(cx))
-                    .child(div().flex_1().child(content)),
-            )
+                    .child(div().flex_1().child(content))
+                    .into_any_element()
+            })
             .children(self.context_menu.as_ref().map(|context_menu| {
                 deferred(
                     anchored()

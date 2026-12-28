@@ -1,0 +1,934 @@
+use super::*;
+use std::collections::BTreeSet;
+
+pub(super) struct LogView {
+    branch_search: Entity<Editor>,
+    fields: [Entity<Editor>; 3],
+    expanded: Option<usize>,
+    collapsed: BTreeSet<String>,
+    branches_visible: bool,
+    branch_width: Pixels,
+    files_ratio: f32,
+    regex: bool,
+    custom: bool,
+    pub(super) reload: bool,
+    pub(super) loading: bool,
+    pub(super) error: Option<SharedString>,
+    task: Option<Task<()>>,
+}
+
+#[derive(Default)]
+struct Filters {
+    text: String,
+    author: String,
+    date: String,
+    path: String,
+    regex: bool,
+    match_case: bool,
+}
+
+impl Filters {
+    fn active(&self) -> bool {
+        !self.text.is_empty()
+            || !self.author.is_empty()
+            || !self.date.is_empty()
+            || !self.path.is_empty()
+    }
+
+    fn arguments(&self, source: &LogSource, order: LogOrder) -> Vec<String> {
+        let mut args = vec![
+            "--literal-pathspecs".into(),
+            "log".into(),
+            "--no-color".into(),
+            "--format=%H%x00%P%x00%D".into(),
+            order.as_arg().into(),
+        ];
+        args.push(
+            if self.regex {
+                "--extended-regexp"
+            } else {
+                "--fixed-strings"
+            }
+            .into(),
+        );
+        if !self.match_case {
+            args.push("--regexp-ignore-case".into());
+        }
+        if !self.author.is_empty() {
+            args.push(format!("--author={}", self.author));
+        }
+        if !self.date.is_empty() {
+            let (after, before) = self.date.split_once("..").unwrap_or((&self.date, ""));
+            if !after.trim().is_empty() {
+                args.push(format!("--since={}", after.trim()));
+            }
+            if !before.trim().is_empty() {
+                args.push(format!("--until={}", before.trim()));
+            }
+        }
+        let hash = git::repository::commit_hash_search_query(&self.text);
+        if !self.text.is_empty() && hash.is_none() {
+            args.push(format!("--grep={}", self.text));
+        }
+        match source {
+            LogSource::Branch(name) => args.extend(["--end-of-options".into(), name.to_string()]),
+            _ => args.extend(
+                [
+                    "--ignore-missing",
+                    "--branches",
+                    "--tags",
+                    "--remotes",
+                    "HEAD",
+                ]
+                .map(String::from),
+            ),
+        }
+        args.push("--".into());
+        if !self.path.is_empty() {
+            args.push(self.path.clone());
+        }
+        args
+    }
+
+    async fn run(
+        self,
+        directory: Arc<std::path::Path>,
+        source: LogSource,
+        order: LogOrder,
+    ) -> anyhow::Result<Vec<Arc<InitialGraphCommitData>>> {
+        let output = util::command::new_command("git")
+            .current_dir(directory.as_ref())
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .args(self.arguments(&source, order))
+            .kill_on_drop(true)
+            .output()
+            .await?;
+        anyhow::ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        let hash =
+            git::repository::commit_hash_search_query(&self.text).map(str::to_ascii_lowercase);
+        let mut commits = Vec::new();
+        for row in String::from_utf8_lossy(&output.stdout).lines() {
+            let mut columns = row.split('\0');
+            let Some(sha) = columns.next() else { continue };
+            if hash.as_ref().is_some_and(|prefix| !sha.starts_with(prefix)) {
+                continue;
+            }
+            let parents = columns
+                .next()
+                .unwrap_or_default()
+                .split_whitespace()
+                .map(str::parse)
+                .collect::<Result<_, _>>()?;
+            let ref_names = columns
+                .next()
+                .unwrap_or_default()
+                .split(", ")
+                .filter(|name| !matches!(*name, "" | "grafted" | "replaced"))
+                .map(|name| name.to_owned().into())
+                .collect();
+            commits.push(Arc::new(InitialGraphCommitData {
+                sha: sha.parse()?,
+                parents,
+                ref_names,
+            }));
+        }
+        Ok(commits)
+    }
+}
+
+struct BranchDivider;
+struct DetailDivider;
+
+impl GitGraph {
+    pub(super) fn enable_log_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut field = |hint: &'static str| {
+            cx.new(|cx| {
+                let mut input = Editor::single_line(window, cx);
+                input.set_placeholder_text(hint, window, cx);
+                input
+            })
+        };
+        let branch_search = field("Branch or tag");
+        let fields = [
+            "Author name or email",
+            "Since or from..to (YYYY-MM-DD)",
+            "Repository-relative path",
+        ]
+        .map(field);
+        self.search_state.editor.update(cx, |input, cx| {
+            input.set_placeholder_text("Text or hash", window, cx)
+        });
+        cx.subscribe(&branch_search, |_, _, event, cx| {
+            if matches!(event, editor::EditorEvent::BufferEdited) {
+                cx.notify()
+            }
+        })
+        .detach();
+        for input in fields.iter().chain([&self.search_state.editor]) {
+            cx.subscribe(input, |this, _, event, cx| {
+                if matches!(event, editor::EditorEvent::BufferEdited) {
+                    this.invalidate_state(cx);
+                }
+            })
+            .detach();
+        }
+        self.commit_details_split_state.update(cx, |state, _| {
+            state.visible_left_ratio = 0.7;
+            state.commit_ratio();
+        });
+        self.column_widths.update(cx, |columns, _| {
+            columns.update_default_widths(
+                [0.07, 0.44, 0.15, 0.24, 0.10]
+                    .map(DefiniteLength::Fraction)
+                    .to_vec(),
+            );
+        });
+        self.toggle_column_visibility(4, cx);
+        self.dock = Some(LogView {
+            branch_search,
+            fields,
+            expanded: None,
+            collapsed: BTreeSet::new(),
+            branches_visible: true,
+            branch_width: px(242.),
+            files_ratio: 0.7,
+            regex: false,
+            custom: false,
+            reload: false,
+            loading: false,
+            error: None,
+            task: None,
+        });
+    }
+
+    pub(super) fn has_custom_log(&self) -> bool {
+        self.dock.as_ref().is_some_and(|view| view.custom)
+    }
+
+    pub(super) fn reload_log(&mut self, cx: &mut Context<Self>) {
+        let repository = self.get_repository(cx);
+        let Some(view) = self.dock.as_mut() else {
+            return;
+        };
+        view.reload = false;
+        view.task = None;
+        view.error = None;
+        view.loading = false;
+        let [author, date, path] = view
+            .fields
+            .each_ref()
+            .map(|field| field.read(cx).text(cx).trim().to_owned());
+        let filters = Filters {
+            text: self.search_state.editor.read(cx).text(cx).trim().to_owned(),
+            author,
+            date,
+            path,
+            regex: view.regex,
+            match_case: self.search_state.case_sensitive,
+        };
+        view.custom = filters.active();
+        if !view.custom {
+            return;
+        }
+        let Some(repo) = repository else { return };
+        if !repo.read(cx).is_trusted() {
+            view.error = Some("Advanced filters require a trusted local repository.".into());
+            return;
+        }
+        let path = repo.read(cx).work_directory_abs_path.clone();
+        let source = self.log_source.clone();
+        let order = self.log_order;
+        view.loading = true;
+        view.task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(220))
+                .await;
+            let result = cx
+                .background_executor()
+                .spawn(filters.run(path, source, order))
+                .await;
+            this.update(cx, |this, cx| {
+                let Some(view) = this.dock.as_mut() else {
+                    return;
+                };
+                if view.reload {
+                    return;
+                }
+                view.loading = false;
+                match result {
+                    Ok(commits) => {
+                        this.graph_data.clear();
+                        this.graph_data.add_commits(&commits);
+                        this.graph_data.max_commit_count =
+                            AllCommitCount::FullyLoaded(commits.len());
+                    }
+                    Err(error) => view.error = Some(error.to_string().into()),
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    fn filter_branch(&mut self, branch: Option<SharedString>, cx: &mut Context<Self>) {
+        self.log_source = branch.map_or(LogSource::All, LogSource::Branch);
+        self.invalidate_state(cx);
+    }
+
+    fn branch_row(
+        &self,
+        name: String,
+        reference: SharedString,
+        depth: usize,
+        icon: IconName,
+        head: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let selected = matches!(&self.log_source,LogSource::Branch(branch) if branch==&reference);
+        let colors = cx.theme().colors();
+        h_flex()
+            .id(SharedString::from(format!("branch-{}", reference)))
+            .w_full()
+            .h(rems(1.6))
+            .flex_none()
+            .pl(rems(0.5 + depth as f32 * 1.1))
+            .gap_1()
+            .rounded_sm()
+            .cursor_pointer()
+            .when(selected, |row| row.bg(colors.element_selected))
+            .hover(|row| row.bg(colors.element_hover))
+            .child(Icon::new(icon).size(IconSize::Small).color(if head {
+                Color::Warning
+            } else {
+                Color::Muted
+            }))
+            .child(Label::new(name).truncate())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.filter_branch((!selected).then(|| reference.clone()), cx)
+            }))
+            .into_any_element()
+    }
+
+    fn branch_group(
+        &self,
+        name: String,
+        depth: usize,
+        key: String,
+        open: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        h_flex()
+            .id(SharedString::from(format!("branch-group-{key}")))
+            .w_full()
+            .h(rems(1.6))
+            .flex_none()
+            .pl(rems(0.25 + depth as f32 * 1.1))
+            .gap_1()
+            .cursor_pointer()
+            .hover(|row| row.bg(cx.theme().colors().element_hover))
+            .child(
+                Icon::new(if open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .size(IconSize::Small)
+                .color(Color::Muted),
+            )
+            .when(depth > 0, |row| {
+                row.child(
+                    Icon::new(IconName::Folder)
+                        .size(IconSize::Small)
+                        .color(Color::Muted),
+                )
+            })
+            .child(Label::new(name).truncate())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(view) = &mut this.dock {
+                    if !view.collapsed.remove(&key) {
+                        view.collapsed.insert(key.clone());
+                    }
+                    cx.notify();
+                }
+            }))
+            .into_any_element()
+    }
+
+    fn branch_tree(&self, view: &LogView, cx: &mut Context<Self>) -> AnyElement {
+        let Some(repository) = self.get_repository(cx) else {
+            return Empty.into_any_element();
+        };
+        let repo = repository.read(cx);
+        let query = view.branch_search.read(cx).text(cx).to_lowercase();
+        let mut rows = Vec::new();
+        if query.is_empty() || "head".contains(&query) {
+            rows.push(self.branch_row(
+                "HEAD (Current Branch)".into(),
+                "HEAD".into(),
+                0,
+                IconName::GitCommit,
+                false,
+                cx,
+            ));
+        }
+        let mut groups = BTreeMap::<String, Vec<_>>::new();
+        for branch in repo
+            .branch_list
+            .iter()
+            .filter(|branch| branch.name().to_lowercase().contains(&query))
+        {
+            let (group, name) = if branch.is_remote() {
+                branch
+                    .name()
+                    .split_once('/')
+                    .unwrap_or(("Remote", branch.name()))
+            } else {
+                ("", branch.name())
+            };
+            groups
+                .entry(group.to_owned())
+                .or_default()
+                .push((name, branch));
+        }
+        let expanded = |key: &str| !query.is_empty() || !view.collapsed.contains(key);
+        for (remote, title) in [(false, "Local"), (true, "Remote")] {
+            let subset = groups
+                .iter()
+                .filter(|(group, _)| group.is_empty() != remote);
+            if subset.clone().next().is_none() {
+                continue;
+            }
+            rows.push(self.branch_group(title.into(), 0, title.into(), expanded(title), cx));
+            if !expanded(title) {
+                continue;
+            }
+            for (group, branches) in subset {
+                if remote {
+                    let key = format!("remote/{group}");
+                    rows.push(self.branch_group(group.clone(), 1, key.clone(), expanded(&key), cx));
+                    if !expanded(&key) {
+                        continue;
+                    }
+                }
+                for (name, branch) in branches {
+                    rows.push(self.branch_row(
+                        name.to_string(),
+                        branch.ref_name.clone(),
+                        if remote { 2 } else { 1 },
+                        if branch.is_head {
+                            IconName::StarFilled
+                        } else {
+                            IconName::GitBranch
+                        },
+                        branch.is_head,
+                        cx,
+                    ));
+                }
+            }
+        }
+        let mut tags = BTreeSet::new();
+        if expanded("Tags") {
+            for entry in &self.graph_data.commits {
+                for tag in entry.data.tag_names() {
+                    if tag.to_lowercase().contains(&query) {
+                        tags.insert(tag);
+                    }
+                }
+            }
+        }
+        if !tags.is_empty() || !expanded("Tags") {
+            rows.push(self.branch_group("Tags".into(), 0, "Tags".into(), expanded("Tags"), cx));
+            for tag in tags {
+                rows.push(self.branch_row(
+                    tag.into(),
+                    format!("refs/tags/{tag}").into(),
+                    1,
+                    IconName::GitCommit,
+                    false,
+                    cx,
+                ));
+            }
+        }
+        v_flex()
+            .id("log-branches")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .children(rows)
+            .when_some(repo.branch_list_error.clone(), |tree, error| {
+                tree.child(Label::new(error).color(Color::Error))
+            })
+            .into_any_element()
+    }
+
+    fn branch_pane(&self, view: &LogView, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors();
+        h_flex()
+            .h_full()
+            .flex_none()
+            .w(view.branch_width)
+            .max_w(relative(0.36))
+            .overflow_hidden()
+            .child(
+                v_flex()
+                    .w(rems(2.))
+                    .flex_none()
+                    .h_full()
+                    .pt_1()
+                    .items_center()
+                    .gap_1()
+                    .border_r_1()
+                    .border_color(colors.border_variant)
+                    .child(
+                        IconButton::new("log-hide-branches", IconName::ChevronLeft)
+                            .tooltip(|_, cx| Tooltip::text("Hide Git Branches", cx))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(view) = &mut this.dock {
+                                    view.branches_visible = false;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(Divider::horizontal())
+                    .child(
+                        IconButton::new("log-manage-branches", IconName::Plus)
+                            .tooltip(|_, cx| Tooltip::text("Create or Switch Branch", cx))
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(zed_actions::git::Branch), cx)
+                            }),
+                    )
+                    .child(
+                        IconButton::new("log-fetch", IconName::ArrowDown)
+                            .tooltip(|_, cx| Tooltip::text("Fetch", cx))
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(zed_actions::git::Fetch), cx)
+                            }),
+                    )
+                    .child(
+                        IconButton::new("log-find-branch", IconName::MagnifyingGlass)
+                            .tooltip(|_, cx| Tooltip::text("Find Branch or Tag", cx))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if let Some(view) = &this.dock {
+                                    view.branch_search.focus_handle(cx).focus(window, cx)
+                                }
+                            })),
+                    )
+                    .child(
+                        IconButton::new("log-head", IconName::Crosshair)
+                            .tooltip(|_, cx| Tooltip::text("Go to HEAD", cx))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.filter_branch(Some("HEAD".into()), cx)
+                            })),
+                    )
+                    .child(
+                        IconButton::new("log-all", IconName::ListTree)
+                            .tooltip(|_, cx| Tooltip::text("Show All Branches", cx))
+                            .on_click(cx.listener(|this, _, _, cx| this.filter_branch(None, cx))),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .h_full()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .mx_1()
+                            .my_1()
+                            .px_1()
+                            .gap_1()
+                            .h(rems(1.85))
+                            .rounded_md()
+                            .border_1()
+                            .border_color(colors.border)
+                            .child(
+                                Icon::new(IconName::MagnifyingGlass)
+                                    .size(IconSize::Small)
+                                    .color(Color::Muted),
+                            )
+                            .child(div().flex_1().min_w_0().child(view.branch_search.clone())),
+                    )
+                    .child(self.branch_tree(view, cx)),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn render_log_layout(
+        &self,
+        content: impl IntoElement,
+        empty: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(view) = &self.dock else {
+            return content.into_any_element();
+        };
+        h_flex()
+            .size_full()
+            .overflow_hidden()
+            .border_t_1()
+            .border_color(cx.theme().colors().border_variant)
+            .on_drag_move::<BranchDivider>(cx.listener(|this, event, _, cx| {
+                if let Some(view) = &mut this.dock {
+                    view.branch_width =
+                        (event.event.position.x - event.bounds.left()).clamp(px(140.), px(600.));
+                    cx.notify();
+                }
+            }))
+            .when(view.branches_visible, |layout| {
+                layout.child(self.branch_pane(view, cx)).child(
+                    div()
+                        .relative()
+                        .flex_none()
+                        .h_full()
+                        .w(px(1.))
+                        .bg(cx.theme().colors().border_variant)
+                        .child(
+                            div()
+                                .id("log-branch-divider")
+                                .absolute()
+                                .left(px(-3.))
+                                .w(px(7.))
+                                .h_full()
+                                .cursor_col_resize()
+                                .on_drag(BranchDivider, |_, _, _, cx| cx.new(|_| Empty)),
+                        ),
+                )
+            })
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_hidden()
+                    .when(empty, |area| area.child(self.render_log_filters(cx)))
+                    .child(div().min_h_0().flex_1().child(content)),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn render_log_filters(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(view) = &self.dock else {
+            return Empty.into_any_element();
+        };
+        let colors = cx.theme().colors();
+        let branch = match &self.log_source {
+            LogSource::Branch(name) => name
+                .strip_prefix("refs/heads/")
+                .or_else(|| name.strip_prefix("refs/remotes/"))
+                .or_else(|| name.strip_prefix("refs/tags/"))
+                .unwrap_or(name),
+            _ => "Branch",
+        };
+        v_flex()
+            .flex_none()
+            .w_full()
+            .border_b_1()
+            .border_color(colors.border_variant)
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .p_1()
+                    .gap_0p5()
+                    .when(!view.branches_visible, |bar| {
+                        bar.child(
+                            IconButton::new("log-show-branches", IconName::ChevronRight)
+                                .tooltip(|_, cx| Tooltip::text("Show Git Branches", cx))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(view) = &mut this.dock {
+                                        view.branches_visible = true;
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w(rems(10.))
+                            .h(rems(1.85))
+                            .pl_1()
+                            .gap_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(colors.border)
+                            .key_context("GitGraphSearchBar")
+                            .on_action(cx.listener(Self::confirm_search))
+                            .child(
+                                Icon::new(IconName::MagnifyingGlass)
+                                    .size(IconSize::Small)
+                                    .color(Color::Muted),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(self.search_state.editor.clone()),
+                            )
+                            .child(
+                                IconButton::new("log-regex", IconName::Regex)
+                                    .toggle_state(view.regex)
+                                    .tooltip(|_, cx| Tooltip::text("Regular Expression", cx))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(view) = &mut this.dock {
+                                            view.regex = !view.regex;
+                                            this.invalidate_state(cx);
+                                        }
+                                    })),
+                            )
+                            .child(
+                                IconButton::new("log-case", IconName::CaseSensitive)
+                                    .toggle_state(self.search_state.case_sensitive)
+                                    .tooltip(|_, cx| Tooltip::text("Match Case", cx))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.search_state.case_sensitive =
+                                            !this.search_state.case_sensitive;
+                                        this.invalidate_state(cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        Button::new("log-branch-filter", branch.to_owned())
+                            .label_size(LabelSize::Small)
+                            .end_icon(
+                                Icon::new(if self.log_source == LogSource::All {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::Close
+                                })
+                                .size(IconSize::XSmall),
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.log_source != LogSource::All {
+                                    this.filter_branch(None, cx);
+                                } else if let Some(view) = &mut this.dock {
+                                    view.branches_visible = true;
+                                    view.branch_search.focus_handle(cx).focus(window, cx);
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .children(["User", "Date", "Path"].into_iter().enumerate().map(
+                        |(index, name)| {
+                            let active = !view.fields[index].read(cx).text(cx).is_empty();
+                            Button::new(name, name)
+                                .label_size(LabelSize::Small)
+                                .color(if active { Color::Accent } else { Color::Muted })
+                                .end_icon(
+                                    Icon::new(if view.expanded == Some(index) {
+                                        IconName::ChevronUp
+                                    } else {
+                                        IconName::ChevronDown
+                                    })
+                                    .size(IconSize::XSmall),
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if let Some(view) = &mut this.dock {
+                                        view.expanded =
+                                            (view.expanded != Some(index)).then_some(index);
+                                        if view.expanded.is_some() {
+                                            view.fields[index].focus_handle(cx).focus(window, cx);
+                                        }
+                                        cx.notify();
+                                    }
+                                }))
+                        },
+                    ))
+                    .child(
+                        IconButton::new("log-refresh", IconName::RotateCw)
+                            .tooltip(|_, cx| Tooltip::text("Refresh", cx))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(repo) = this.get_repository(cx) {
+                                    repo.update(cx, |repo, cx| repo.refresh_local_status(cx));
+                                }
+                                this.invalidate_state(cx);
+                            })),
+                    )
+                    .child(
+                        IconButton::new("log-columns", IconName::Eye)
+                            .tooltip(|_, cx| Tooltip::text("View Options", cx))
+                            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                                this.deploy_header_context_menu(event.position(), window, cx)
+                            })),
+                    )
+                    .when(view.custom, |bar| {
+                        bar.child(
+                            IconButton::new("log-reset", IconName::XCircle)
+                                .tooltip(|_, cx| Tooltip::text("Clear Filters", cx))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if let Some(view) = &mut this.dock {
+                                        for field in
+                                            view.fields.iter().chain([&this.search_state.editor])
+                                        {
+                                            field.update(cx, |input, cx| {
+                                                input.set_text("", window, cx)
+                                            });
+                                        }
+                                        view.expanded = None;
+                                    }
+                                    this.filter_branch(None, cx);
+                                })),
+                        )
+                    }),
+            )
+            .when_some(view.expanded, |bar, index| {
+                bar.child(
+                    h_flex()
+                        .px_2()
+                        .py_1()
+                        .gap_2()
+                        .child(Label::new(["User", "Date", "Path"][index]).color(Color::Muted))
+                        .child(div().flex_1().child(view.fields[index].clone()))
+                        .child(
+                            IconButton::new("log-clear-field", IconName::Close).on_click(
+                                cx.listener(move |this, _, window, cx| {
+                                    if let Some(view) = &mut this.dock {
+                                        view.fields[index]
+                                            .update(cx, |input, cx| input.set_text("", window, cx));
+                                        view.expanded = None;
+                                        cx.notify();
+                                    }
+                                }),
+                            ),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
+    pub(super) fn render_log_inspector(
+        &self,
+        files: impl IntoElement,
+        toggle: impl IntoElement,
+        count: usize,
+        sha: SharedString,
+        author: SharedString,
+        email: SharedString,
+        timestamp: String,
+        refs: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(view) = &self.dock else {
+            return Empty.into_any_element();
+        };
+        let short = sha.chars().take(8).collect::<String>();
+        let colors = cx.theme().colors();
+        let ratio = self.commit_details_split_state.read(cx).right_ratio();
+        v_flex()
+            .h_full()
+            .min_w(rems(12.))
+            .max_w(relative(0.65))
+            .w(relative(ratio))
+            .flex_none()
+            .overflow_hidden()
+            .on_drag_move::<DetailDivider>(cx.listener(|this, event, _, cx| {
+                if let Some(view) = &mut this.dock {
+                    view.files_ratio = ((event.event.position.y - event.bounds.top())
+                        / event.bounds.size.height.max(px(1.)))
+                    .clamp(0.2, 0.85);
+                    cx.notify();
+                }
+            }))
+            .child(
+                v_flex()
+                    .w_full()
+                    .min_h_0()
+                    .h(relative(view.files_ratio))
+                    .flex_none()
+                    .overflow_hidden()
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .h(rems(2.35))
+                            .w_full()
+                            .px_1()
+                            .gap_1()
+                            .child(
+                                IconButton::new("log-diff", IconName::FileDiff)
+                                    .tooltip(|_, cx| Tooltip::text("Show Diff", cx))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_selected_commit_view(window, cx)
+                                    })),
+                            )
+                            .child(toggle)
+                            .child(
+                                Label::new(format!(
+                                    "{count} {}",
+                                    if count == 1 { "file" } else { "files" }
+                                ))
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                            ),
+                    )
+                    .child(files),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .h(px(1.))
+                    .w_full()
+                    .bg(colors.border_variant)
+                    .child(
+                        div()
+                            .id("log-details-divider")
+                            .absolute()
+                            .top(px(-3.))
+                            .w_full()
+                            .h(px(7.))
+                            .cursor_row_resize()
+                            .on_drag(DetailDivider, |_, _, _, cx| cx.new(|_| Empty)),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .id("log-details")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .pb_2()
+                    .child(self.render_commit_message(window, cx))
+                    .child(
+                        h_flex()
+                            .px_2()
+                            .gap_1()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .id("log-copy-sha")
+                                    .cursor_pointer()
+                                    .child(Label::new(short).color(Color::Accent))
+                                    .tooltip(|_, cx| Tooltip::text("Copy Commit Hash", cx))
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            sha.to_string(),
+                                        ))
+                                    }),
+                            )
+                            .child(Label::new(author))
+                            .when(!email.is_empty(), |row| {
+                                row.child(Label::new(format!("<{email}>")).color(Color::Accent))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .child(Label::new(timestamp).color(Color::Muted)),
+                    )
+                    .when(!refs.is_empty(), |details| {
+                        details.child(div().px_2().child(Label::new(refs).color(Color::Accent)))
+                    }),
+            )
+            .into_any_element()
+    }
+}
