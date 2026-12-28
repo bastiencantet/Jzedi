@@ -2645,7 +2645,6 @@ mod tests {
         assert_target(cx, &picker, &linked);
         for (theme, rem) in [("Islands Light", 13.), ("Islands Dark", 19.5)] {
             cx.update(|_, cx| {
-                use gpui::UpdateGlobal as _;
                 cx.update_global::<SettingsStore, _>(|store, cx| {
                     store.update_user_settings(cx, |settings| {
                         settings.theme.theme = Some(settings::ThemeSelection::Static(

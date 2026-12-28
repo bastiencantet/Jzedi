@@ -2530,7 +2530,7 @@ mod tests {
         );
         assert_eq!(cx.update(|_, cx| cx.windows().len()), open_windows);
 
-        fs.create_symlink(&linked, other).await.unwrap();
+        fs.create_symlink(&linked, other.clone()).await.unwrap();
         let err = open_secondary(cx).await.err().unwrap();
         assert!(err.to_string().contains("replaced with a symbolic link"));
         assert_eq!(cx.update(|_, cx| cx.windows().len()), open_windows);

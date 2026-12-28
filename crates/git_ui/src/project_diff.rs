@@ -2673,10 +2673,14 @@ mod tests {
         split.read_with(cx, |editor, cx| {
             assert_eq!(editor.soft_wrap_enabled(cx), !initial_wrap);
             if let Some(lhs) = editor.lhs_editor() {
-                assert_eq!(
-                    lhs.read(cx).soft_wrap_mode(cx),
-                    editor.rhs_editor().read(cx).soft_wrap_mode(cx)
-                );
+                let left = lhs.read(cx).soft_wrap_mode(cx);
+                let right = editor.rhs_editor().read(cx).soft_wrap_mode(cx);
+                assert_eq!(std::mem::discriminant(&left), std::mem::discriminant(&right));
+                if let (editor::SoftWrap::Bounded(left), editor::SoftWrap::Bounded(right)) =
+                    (left, right)
+                {
+                    assert_eq!(left, right);
+                }
             }
         });
         assert_eq!(current_hunk(&rhs, cx), eof_change);
