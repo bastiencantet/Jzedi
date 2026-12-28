@@ -187,14 +187,17 @@ pub struct ReleaseAsset {
 }
 
 #[derive(Clone, Copy, Debug, RegisterSetting)]
-struct AutoUpdateSetting(bool);
+struct AutoUpdateSetting(bool, settings::UpdateChannel);
 
 /// Whether or not to automatically check for updates.
 ///
 /// Default: true
 impl Settings for AutoUpdateSetting {
     fn from_settings(content: &settings::SettingsContent) -> Self {
-        Self(content.auto_update.unwrap())
+        Self(
+            content.auto_update.unwrap(),
+            content.update_channel.unwrap_or_default(),
+        )
     }
 }
 
@@ -249,8 +252,15 @@ pub fn init(client: Arc<Client>, cx: &mut App) {
                 .0
                 .then(|| updater.start_polling(cx));
 
+            let mut channel = AutoUpdateSetting::get_global(cx).1;
             cx.observe_global::<SettingsStore>(move |updater: &mut AutoUpdater, cx| {
-                if AutoUpdateSetting::get_global(cx).0 {
+                let AutoUpdateSetting(enabled, next_channel) = *AutoUpdateSetting::get_global(cx);
+                if channel != next_channel {
+                    channel = next_channel;
+                    updater.cancel_network_poll(cx);
+                    update_subscription.take();
+                }
+                if enabled {
                     if update_subscription.is_none() {
                         update_subscription = Some(updater.start_polling(cx))
                     }
@@ -765,8 +775,9 @@ impl AutoUpdater {
             return Ok(());
         }
 
-        let release = jzedi::latest(&client).await?;
-        let fetched_version = release.version()?.to_string();
+        let channel = cx.update(|cx| AutoUpdateSetting::get_global(cx).1);
+        let release = jzedi::latest(&client, channel).await?;
+        let fetched_version = release.version(channel)?.to_string();
         let newer_version = Self::check_if_fetched_version_is_newer(
             ReleaseChannel::Stable,
             Ok(None),
@@ -787,7 +798,7 @@ impl AutoUpdater {
             return Ok(());
         };
 
-        let package = jzedi::package(release)?;
+        let package = release.package(channel)?;
         this.update(cx, |this, cx| {
             this.status = AutoUpdateStatus::Downloading {
                 version: newer_version.clone(),
@@ -1353,6 +1364,10 @@ mod tests {
                 .expect("Unable to set user settings");
             cx.set_global(store);
             assert!(AutoUpdateSetting::get_global(cx).0);
+            assert_eq!(
+                AutoUpdateSetting::get_global(cx).1,
+                settings::UpdateChannel::Stable
+            );
         });
     }
 
@@ -1575,6 +1590,67 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[gpui::test]
+    async fn test_jzedi_update_channel_restarts_checks_and_never_downgrades(
+        cx: &mut TestAppContext,
+    ) {
+        use std::sync::atomic::AtomicUsize;
+        let requests = Arc::new(AtomicUsize::new(0));
+        let http = FakeHttpClient::create({
+            let requests = requests.clone();
+            move |request| {
+                let index = requests.fetch_add(1, atomic::Ordering::SeqCst);
+                async move {
+                    if index == 1 {
+                        assert_eq!(request.uri().path(), "/repos/bastiencantet/Jzedi/releases");
+                        assert_eq!(request.uri().query(), Some("per_page=30"));
+                        let body = serde_json::json!([{
+                            "tag_name":"v0.1.32", "draft":false,"prerelease":true,
+                            "assets":[{"name":"Jzedi-macOS-arm64-0.1.32.zip","size":10,"digest": format!("sha256:{}", "a".repeat(64))}]
+                        }]);
+                        Ok(Response::new(body.to_string().into()))
+                    } else {
+                        assert_eq!(
+                            request.uri().path(),
+                            "/repos/bastiencantet/Jzedi/releases/latest"
+                        );
+                        if index == 0 {
+                            return std::future::pending().await;
+                        }
+                        Ok(Response::new(r#"{"tag_name":"v0.1.30","draft":false,"prerelease":false,"assets":[]}"#.into()))
+                    }
+                }
+            }
+        });
+        let updater = cx.update(|cx| {
+            settings::init(cx);
+            cx.set_global(db::AppDatabase::test_new());
+            release_channel::init_test(Version::new(0, 1, 32), ReleaseChannel::Stable, cx);
+            let client = Client::new(Arc::new(FakeSystemClock::new()), http, cx);
+            crate::init(client, cx);
+            AutoUpdater::get(cx).unwrap()
+        });
+        cx.run_until_parked();
+        for (index, channel) in ["beta", "stable"].into_iter().enumerate() {
+            cx.update(|cx| {
+                cx.update_global::<SettingsStore, _>(|store, cx| {
+                    store
+                        .set_user_settings(
+                            &serde_json::json!({"update_channel":channel}).to_string(),
+                            cx,
+                        )
+                        .expect("valid update channel");
+                })
+            });
+            cx.run_until_parked();
+            assert_eq!(requests.load(atomic::Ordering::SeqCst), index + 2);
+            assert_eq!(
+                updater.read_with(cx, |updater, _| updater.status()),
+                AutoUpdateStatus::Idle
+            );
+        }
     }
 
     #[gpui::test]

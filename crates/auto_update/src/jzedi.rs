@@ -1,5 +1,6 @@
 use super::*;
 use anyhow::ensure;
+use settings::UpdateChannel;
 use sha2::{Digest, Sha256};
 
 pub const RELEASES: &str = "https://github.com/bastiencantet/Jzedi/releases";
@@ -200,9 +201,15 @@ pub struct Package {
     pub size: u64,
 }
 
-pub(super) async fn latest(client: &HttpClientWithUrl) -> Result<Release> {
+pub(super) async fn latest(client: &HttpClientWithUrl, channel: UpdateChannel) -> Result<Release> {
+    let endpoint = match channel {
+        UpdateChannel::Stable => LATEST,
+        UpdateChannel::Beta => {
+            "https://api.github.com/repos/bastiencantet/Jzedi/releases?per_page=30"
+        }
+    };
     let request = http_client::http::Request::builder()
-        .uri(LATEST)
+        .uri(endpoint)
         .header("User-Agent", "Jzedi-Updater")
         .body(Default::default())?;
     let mut response = client.send(request).await?;
@@ -217,14 +224,32 @@ pub(super) async fn latest(client: &HttpClientWithUrl) -> Result<Release> {
         .take(2_000_000)
         .read_to_end(&mut body)
         .await?;
-    Ok(serde_json::from_slice(&body)?)
+    match channel {
+        UpdateChannel::Stable => Ok(serde_json::from_slice(&body)?),
+        UpdateChannel::Beta => beta_candidate(serde_json::from_slice(&body)?),
+    }
+}
+
+// GitHub orders releases by date, which need not match semantic version order.
+// A partially uploaded build must not hide a complete release.
+fn beta_candidate(releases: Vec<Release>) -> Result<Release> {
+    releases
+        .into_iter()
+        .filter_map(|release| {
+            let version = release.version(UpdateChannel::Beta).ok()?;
+            release.package(UpdateChannel::Beta).ok()?;
+            Some((version, release))
+        })
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, release)| release)
+        .context("No complete Jzedi release found for the Beta channel")
 }
 
 impl Release {
-    pub(super) fn version(&self) -> Result<Version> {
+    pub(super) fn version(&self, channel: UpdateChannel) -> Result<Version> {
         ensure!(
-            !self.draft && !self.prerelease,
-            "Expected a stable Jzedi release"
+            !self.draft && (!self.prerelease || channel == UpdateChannel::Beta),
+            "Release is not available on the selected update channel"
         );
         let version = Version::parse(
             self.tag_name
@@ -233,47 +258,44 @@ impl Release {
         )?;
         ensure!(
             version.pre.is_empty() && version.build.is_empty(),
-            "Expected a stable Jzedi version"
+            "Expected a numeric Jzedi version"
         );
         Ok(version)
     }
-}
 
-pub(super) fn package(release: Release) -> Result<Package> {
-    let version = release.version()?;
-    let name = format!("Jzedi-macOS-arm64-{version}.zip");
-    let mut matching_assets = release
-        .assets
-        .into_iter()
-        .filter(|asset| asset.name == name);
-    let asset = matching_assets
-        .next()
-        .context("Missing Jzedi Apple Silicon package")?;
-    ensure!(
-        matching_assets.next().is_none(),
-        "Ambiguous Jzedi Apple Silicon packages"
-    );
-    let digest = asset
-        .digest
-        .as_deref()
-        .and_then(|value| value.strip_prefix("sha256:"))
-        .context("Missing Jzedi SHA-256 digest")?;
-    ensure!(
-        digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()),
-        "Invalid Jzedi digest"
-    );
-    ensure!(
-        (1..=1_073_741_824).contains(&asset.size),
-        "Invalid Jzedi archive size"
-    );
-    Ok(Package {
-        asset: ReleaseAsset {
-            version: version.to_string(),
-            url: format!("{RELEASES}/download/v{version}/{name}"),
-        },
-        digest: digest.to_ascii_lowercase(),
-        size: asset.size,
-    })
+    pub(super) fn package(&self, channel: UpdateChannel) -> Result<Package> {
+        let version = self.version(channel)?;
+        let name = format!("Jzedi-macOS-arm64-{version}.zip");
+        let mut matching_assets = self.assets.iter().filter(|asset| asset.name == name);
+        let asset = matching_assets
+            .next()
+            .context("Missing Jzedi Apple Silicon package")?;
+        ensure!(
+            matching_assets.next().is_none(),
+            "Ambiguous Jzedi Apple Silicon packages"
+        );
+        let digest = asset
+            .digest
+            .as_deref()
+            .and_then(|value| value.strip_prefix("sha256:"))
+            .context("Missing Jzedi SHA-256 digest")?;
+        ensure!(
+            digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "Invalid Jzedi digest"
+        );
+        ensure!(
+            (1..=1_073_741_824).contains(&asset.size),
+            "Invalid Jzedi archive size"
+        );
+        Ok(Package {
+            asset: ReleaseAsset {
+                version: version.to_string(),
+                url: format!("{RELEASES}/download/v{version}/{name}"),
+            },
+            digest: digest.to_ascii_lowercase(),
+            size: asset.size,
+        })
+    }
 }
 
 pub fn verify(hash: Sha256, bytes: u64, size: u64, digest: &str) -> Result<()> {
@@ -624,6 +646,40 @@ mod tests {
             .unwrap();
         assert!(record_launch(&kvp, &version, 55, false).await.unwrap());
         assert!(!record_launch(&kvp, &version, 55, false).await.unwrap());
+    }
+
+    fn package(release: Release) -> Result<Package> {
+        release.package(UpdateChannel::Stable)
+    }
+
+    #[test]
+    fn beta_includes_stable_and_skips_incomplete_or_draft_releases() -> Result<()> {
+        fn candidate(patch: u64, prerelease: bool) -> Release {
+            let mut item = release();
+            item.tag_name = format!("v0.1.{patch}");
+            item.assets[0].name = format!("Jzedi-macOS-arm64-0.1.{patch}.zip");
+            item.prerelease = prerelease;
+            item
+        }
+        let mut draft = candidate(34, true);
+        draft.draft = true;
+        let mut broken = candidate(35, false);
+        broken.assets[0].digest = None;
+        let selected = beta_candidate(vec![
+            candidate(32, true),
+            draft,
+            broken,
+            candidate(31, false),
+        ])?;
+        assert!(selected.package(UpdateChannel::Stable).is_err());
+        assert_eq!(
+            selected.package(UpdateChannel::Beta)?.asset.version,
+            "0.1.32"
+        );
+        let stable = beta_candidate(vec![candidate(32, true), candidate(33, false)])?;
+        assert_eq!(stable.package(UpdateChannel::Beta)?.asset.version, "0.1.33");
+        assert!(beta_candidate(Vec::new()).is_err());
+        Ok(())
     }
 
     fn release() -> Release {

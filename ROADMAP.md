@@ -1,10 +1,10 @@
-# Jzedi — du build 65 à la bêta publique
+# Jzedi — du build 66 à la bêta publique
 
 **Décision du 28 décembre 2026 — ouvrir un pilote Mac après validation du prochain binaire. Garder la campagne publique pour la sortie du pilote.**
 
 **Jzedi est un IDE modulaire pour plusieurs écosystèmes.** Un seul éditeur, un seul projet et plusieurs modules actifs à la fois. Un monorepo peut combiner un frontend Web, un service JVM, une bibliothèque Rust et une base SQL. Le Web est le premier parcours à finaliser. Les extensions Zed restent disponibles indépendamment du choix des modules. Le pont IntelliJ reste expérimental.
 
-[Version distribuée](https://github.com/bastiencantet/Jzedi/releases/tag/v0.1.31) · [Historique jusqu’au 13 décembre](ROADMAP-HISTORY.md) · [Validation par lots](docs/batched-validation.md) · [Limites de PotPourri](docs/intellij-bridge.md)
+[Version distribuée](https://github.com/bastiencantet/Jzedi/releases/tag/v0.1.32) · [Historique jusqu’au 13 décembre](ROADMAP-HISTORY.md) · [Validation par lots](docs/batched-validation.md) · [Limites de PotPourri](docs/intellij-bridge.md)
 
 ## Ce qui est vérifié
 
@@ -53,7 +53,8 @@ Le [registre Rust](crates/zed/src/zed/jzedi_modules/catalog.rs) déclare les ide
 Chaque case reste ouverte jusqu’à obtention d’une preuve associée au même candidat. Les numéros de version seront choisis au moment de la livraison.
 
 - [ ] **Intégration.** Examiner les changements locaux, inclure les SVG et sources Java non suivis, comparer la copie de PotPourri avec la version retenue. Figer les révisions Jzedi, Zed et PotPourri. Reproduire le build depuis un clone propre.
-- [x] **Import local au premier démarrage, après le build 65.** Proposer les profils compatibles détectés sur le Mac. Permettre de choisir les réglages à reprendre ou de passer cette étape. Rouvrir le sélecteur via **Tools → Import IDE Profile…**. [Périmètre et vérification](docs/batched-validation.md#import-de-profil-au-premier-démarrage).
+- [x] **Canaux de mise à jour, build 66.** Stable par défaut. Beta inclut les préversions. Le retour au canal stable conserve la version installée jusqu’à une version supérieure.
+- [x] **Import local au premier démarrage, build 66.** Proposer les profils compatibles détectés sur le Mac. Permettre de choisir les réglages à reprendre ou de passer cette étape. Rouvrir le sélecteur via **Tools → Import IDE Profile…**. [Périmètre et vérification](docs/batched-validation.md#import-de-profil-au-premier-démarrage).
 - [ ] **Premier lancement.** Installer depuis le ZIP sur un compte macOS vierge. Ouvrir un projet sans Java ni connexion à un fournisseur IA. Vérifier les demandes de consentement, le fonctionnement hors ligne et la séparation des préférences Zed et Jzedi.
 - [ ] **Parcours TypeScript.** Essayer un dépôt Vite et un monorepo pnpm. Ouvrir par double Maj, naviguer entre déclaration et usages, renommer entre fichiers, annuler, formater, lire les diagnostics ESLint, lancer Vitest, s’arrêter à un point d’arrêt et relancer un test individuel. Vérifier le diff final sur disque.
 - [ ] **Git.** Ouvrir deux worktrees du même dépôt. Vérifier le chemin du terminal, la branche, les changements et le dernier projet rouvert. Tester diff côte à côte, sélection partielle, conflit, annulation et commit. Contrôler que l’autre worktree reste intact.

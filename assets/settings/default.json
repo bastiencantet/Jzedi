@@ -1623,8 +1623,10 @@
   //
   // Default: false
   "disable_ai": false,
-  // Check for stable Jzedi updates in the packaged Apple Silicon app.
+  // Check for Jzedi updates in the packaged Apple Silicon app.
   "auto_update": true,
+  // Use "beta" to include pre-releases in automatic and manual checks.
+  "update_channel": "stable",
   // How to render LSP `textDocument/documentColor` colors in the editor.
   //
   // Possible values:

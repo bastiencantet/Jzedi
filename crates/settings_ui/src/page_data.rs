@@ -484,12 +484,26 @@ pub(super) fn general_page(cx: &App) -> SettingsPage {
         ]
     }
 
-    fn auto_update_section() -> [SettingsPageItem; 2] {
+    fn auto_update_section() -> [SettingsPageItem; 3] {
         [
             SettingsPageItem::SectionHeader("Auto Update"),
             SettingsPageItem::SettingItem(SettingItem {
+                title: "Update Channel",
+                description: "Stable offers public releases only. Beta also includes pre-releases. Switching back to Stable never downgrades Jzedi.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("update_channel"),
+                    pick: |settings_content| settings_content.update_channel.as_ref(),
+                    write: |settings_content, value, _| {
+                        settings_content.update_channel = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
                 title: "Auto Update",
-                description: "Download and install stable Jzedi updates from GitHub on Apple Silicon. Restart when ready.",
+                description: "Download and install Jzedi updates from GitHub on Apple Silicon. Restart when ready.",
                 field: Box::new(SettingField {
                     organization_override: None,
                     json_path: Some("auto_update"),
