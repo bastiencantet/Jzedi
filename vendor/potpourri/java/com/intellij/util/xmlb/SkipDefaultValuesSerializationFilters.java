@@ -75,11 +75,19 @@ public class SkipDefaultValuesSerializationFilters extends SerializationFilterBa
             var leftChildren = left.getChildren();
             var rightChildren = right.getChildren();
             if (!left.getName().equals(right.getName()) || leftChildren.size() != rightChildren.size()
-                    || !new ArrayList<>(left.attributeValues().entrySet()).equals(
-                            new ArrayList<>(right.attributeValues().entrySet()))) return false;
+                    || !attributes(left).equals(attributes(right))) return false;
             for (int i = 0; i < leftChildren.size(); i++)
                 pending.push(new Elements(leftChildren.get(i), rightChildren.get(i)));
         }
         return true;
+    }
+
+    private static java.util.List<String> attributes(org.jdom.Element element) {
+        var result = new ArrayList<String>();
+        for (var attribute : element.getAttributes()) {
+            result.add(attribute.getName());
+            result.add(attribute.getValue());
+        }
+        return result;
     }
 }

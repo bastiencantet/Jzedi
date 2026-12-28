@@ -193,6 +193,7 @@ impl ButtonSize {
 #[derive(IntoElement, Documented, RegisterComponent)]
 pub struct ButtonLike {
     pub(super) base: Div,
+    pub(super) compact_rail: bool,
     id: ElementId,
     pub(super) style: ButtonStyle,
     pub(super) disabled: bool,
@@ -234,6 +235,7 @@ impl ButtonLike {
     pub fn new(id: impl Into<ElementId>) -> Self {
         Self {
             base: div(),
+            compact_rail: false,
             id: id.into(),
             style: ButtonStyle::default(),
             disabled: false,
@@ -470,14 +472,30 @@ impl ParentElement for ButtonLike {
 }
 
 impl RenderOnce for ButtonLike {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let style = self
             .selected_style
             .filter(|_| self.selected)
             .unwrap_or(self.style);
 
-        let appearance = button::appearance(style, self.layer, self.selected, self.disabled, cx);
-        let radius = button::radius(style);
+        let mut appearance =
+            button::appearance(style, self.layer, self.selected, self.disabled, cx);
+        let radius = if self.compact_rail {
+            if self.selected
+                && !self.disabled
+                && (!window.is_window_active() || matches!(style, ButtonStyle::Subtle))
+            {
+                let colors = cx.theme().colors();
+                if let Some(background) = colors.panel_inactive_selection_background {
+                    appearance.background = background;
+                    appearance.hover = background.blend(colors.ghost_element_hover);
+                    appearance.active = background.blend(colors.ghost_element_active);
+                }
+            }
+            tokens::scaled(tokens::RADIUS_SMALL)
+        } else {
+            button::radius(style)
+        };
         let is_outlined = matches!(
             style,
             ButtonStyle::Outlined | ButtonStyle::OutlinedGhost | ButtonStyle::OutlinedCustom(_)

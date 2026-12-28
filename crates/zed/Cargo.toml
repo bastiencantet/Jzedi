@@ -12,6 +12,7 @@ default-run = "jzedi"
 workspace = true
 
 [features]
+modules-qa = []
 islands-search-qa = ["gpui_platform/test-support", "settings_ui/islands-preview", "extensions_ui/islands-preview"]
 inspector = [
     "gpui/inspector",

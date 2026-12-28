@@ -10,13 +10,13 @@ Le lecteur suit les modules déclarés dans `content`, les groupes, les référe
 | Kubernetes 252.28539.170 | Tools → Services → Kubernetes | Add Clusters |
 | String Manipulation 9.16.0 | Edit → String Manipulation | Switch Case |
 
-Un libellé visible ne garantit pas que son action fonctionne. Une classe absente du catalogue d’actions de la passerelle reste désactivée. Les actions Java candidates exigent toujours la confirmation avant exécution. Les groupes construits dynamiquement en Java et les menus contextuels de l’éditeur ne sont pas rendus. Les sous-menus Docker et Kubernetes n’exécutent pas leurs services IntelliJ.
+Un libellé visible ne garantit pas que son action fonctionne. Une classe absente du catalogue d’actions de la passerelle reste désactivée. Les actions Java candidates exigent un accord, donné une fois par plugin installé. Les groupes construits dynamiquement en Java et les menus contextuels de l’éditeur ne sont pas rendus. Les sous-menus Docker et Kubernetes n’exécutent pas leurs services IntelliJ.
 
 ## Actions sur le document actif
 
 Sélectionner du texte dans un éditeur simple. Ouvrir **Tools → Run IntelliJ Action…**, choisir le JAR de démonstration PotPourri puis **Inspect Editor** ou **Selection Summary**. Le premier exemple demande une sélection principale non vide. Le second permet de vérifier les curseurs multiples.
 
-Après confirmation, Jzedi vérifie que le même fichier est toujours actif. Il transmet à la JVM son chemin local éventuel, le nom du projet, le texte non enregistré, les sélections et l’arbre syntaxique disponible. Un onglet sans chemin ne fournit aucun VirtualFile. Les positions sont en UTF-16. Le choix **Run Read-Only** bloque les modifications du document via la passerelle. **Run and Apply Edits** permet de modifier une copie du document actif pour cette exécution. La JVM peut toujours accéder aux ressources autorisées au compte utilisateur.
+Après l’accord, donné à l’installation ou à la première exécution, Jzedi vérifie que le même fichier est toujours actif. Il transmet à la JVM son chemin local éventuel, le nom du projet, le texte non enregistré, les sélections et l’arbre syntaxique disponible. Un onglet sans chemin ne fournit aucun VirtualFile. Les positions sont en UTF-16. Une exécution peut appliquer une modification annulable au document actif, sauf si le fichier est en lecture seule. La JVM peut toujours accéder aux ressources autorisées au compte utilisateur.
 
 Pour tester l’écriture, choisir **Wrap Selection** sur le texte `alpha`. Vérifier que le résultat est `[alpha]`, puis annuler avec ⌘Z et rétablir avec ⇧⌘Z. Les écritures de tous les curseurs forment une seule transaction. Une action autorisée qui déplace uniquement les curseurs met à jour la sélection sans écrire dans le document. Une exception, une réponse invalide ou un changement du fichier, de sa version, des sélections ou des autorisations empêche l’application du résultat. Le calcul des différences se fait en arrière-plan. La sauvegarde suit les réglages habituels de Jzedi.
 
@@ -30,7 +30,7 @@ Pour une archive locale, utiliser **Tools → Open IntelliJ Tool Window…** et 
 
 Le panneau s’ouvre en bas. Les fenêtres suivantes rejoignent le même panneau. Les boutons de sélection conservent leur état. La croix ferme la fenêtre courante. Masquer le panneau ou changer de panneau dans ce dock termine toutes ses sessions.
 
-**Open Separately** lance une JVM dédiée à la fenêtre. **Share JVM** permet aux fenêtres approuvées de réutiliser un processus commun à toute l’application, y compris entre projets. Chaque fenêtre reçoit un chargeur de classes distinct. Seuls des plugins de confiance mutuelle doivent partager le processus. Un blocage ou crash peut affecter toutes les fenêtres partagées. La JVM partagée s’arrête 60 secondes après la fermeture de la dernière fenêtre. Aucun délai ne ferme une fenêtre encore ouverte.
+Les plugins installés depuis le Marketplace partagent automatiquement une seule JVM, y compris entre projets. Aucun mode n’est à choisir. L’accord est donné une fois à l’installation, puis les fenêtres s’ouvrent directement. Un plugin installé avant ce changement demande l’accord à sa première ouverture. Chaque fenêtre reçoit un chargeur de classes distinct, mais ces plugins ne sont pas isolés les uns des autres. Une panne du processus ferme les fenêtres ouvertes. Le plugin dont la requête a échoué s’ouvre ensuite dans sa propre JVM jusqu’au redémarrage de Jzedi. La JVM commune s’arrête 60 secondes après la fermeture de la dernière fenêtre, ou immédiatement si elle a hébergé Services. Une archive choisie manuellement demande un accord à chaque ouverture et utilise toujours sa propre JVM.
 
 Sur Mac, les fenêtres utilisent en priorité OpenJ9 25 dans `~/Library/Application Support/Jzedi/runtimes/openj9-25/Contents/Home`. Sans cette installation, elles utilisent le runtime de secours de PotPourri. Les actions ponctuelles restent sur le lanceur Java existant.
 
@@ -44,7 +44,7 @@ Pour un essai, utiliser le fichier `demo.jar` produit par la compilation de PotP
 
 ## Vue Services des plugins
 
-Le bouton **Services** se trouve en bas de la barre d’outils à gauche. Le menu **View → Services** ouvre le même panneau. Il liste les plugins Services installés et activés, ou ouvre le **Plugin Marketplace** si la liste est vide. Sélectionner un fournisseur affiche la confirmation habituelle avant de démarrer Java.
+Le bouton **Services** se trouve en bas de la barre d’outils à gauche. Le menu **View → Services** ouvre le même panneau. Il liste les plugins Services installés et activés, ou ouvre le **Plugin Marketplace** si la liste est vide. Sélectionner un fournisseur déjà accepté l’ouvre directement.
 
 Sur Mac, lancer `script/install-potpourri-kotlin` pour les plugins qui utilisent Kotlin, Apache Commons Codec, Bouncy Castle, Guava, Gson, SnakeYAML, Commons Lang ou Jackson. Le script vérifie les empreintes des bibliothèques. Pour Docker 262.13037.25, utiliser Java 25. Relancer Jzedi après installation puis ouvrir **View → Tool Windows → Services · Docker**. Le dialogue précise les classes que l’archive demande à charger. Une JVM séparée conserve les droits du compte utilisateur.
 
@@ -82,7 +82,7 @@ Une archive Marketplace devient visible après publication de son reçu puis de 
 
 Dans **Installed**, **Disable** retire les entrées des menus et ferme les fenêtres qui utilisent l’archive Java, y compris via une dépendance. **Enable** rétablit ces entrées et les prochaines ouvertures repassent par le dialogue de confiance de Jzedi.
 
-Le bouton **Update…** d’un résultat Marketplace déjà installé vérifie la dernière version publique d’une archive Java gratuite. Jzedi ferme les fenêtres utilisant la version précédente après le remplacement. Une exécution de la nouvelle version demande à nouveau le consentement Java.
+Le bouton **Update…** d’un résultat Marketplace déjà installé vérifie la dernière version publique d’une archive Java gratuite. Jzedi ferme les fenêtres utilisant la version précédente après le remplacement. L’accord donné à l’installation reste valable pour la nouvelle version.
 
 Le tableau de bord Docker utilise les groupes facultatifs de `script/install-potpourri-kotlin --jackson-kotlin` et `script/install-potpourri-kotlin --miglayout-only`. Le banc observe une valeur provenant de l’inspection dans Dashboard et une ligne de la réponse dans Log, puis vérifie la déconnexion et la réouverture.
 

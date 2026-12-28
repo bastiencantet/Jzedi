@@ -398,46 +398,99 @@ impl PluginOrigin {
 }
 
 /// Both action and tool-window launches use the same immutable dependency plan.
-/// Selecting an optional contribution does not authorize network access or Java execution.
+/// The caller has consent for the archives. Only pinned catalog entries are downloaded.
 pub(super) async fn prepare_platform_modules(
     dependencies: &WindowDependencies,
     owner: &WeakEntity<Workspace>,
     origin: &PluginOrigin,
     archives: &[PathBuf],
     cx: &mut AsyncWindowContext,
-) -> Result<bool> {
+) -> Result<()> {
+    let requested = dependencies.platform_modules().map(str::to_owned).collect();
+    install_platform_modules(requested, owner, origin, archives, cx).await?;
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
-        let requested: Vec<_> = dependencies.platform_modules().map(str::to_owned).collect();
+        let inputs = archives.to_vec();
+        let inferred = cx.background_spawn(async move {
+            WindowDependencies::inferred_library_modules(&inputs)
+        }).await;
+        match inferred {
+            Ok(modules) => {
+                if let Err(error) = install_platform_modules(modules, owner, origin, archives, cx).await {
+                    log::warn!("Optional plugin library setup failed: {error:#}");
+                }
+            }
+            Err(error) => log::warn!("Could not infer optional plugin libraries: {error:#}"),
+        }
+        origin.check(owner, cx)?;
+        ensure_archives_enabled(archives)?;
+    }
+    Ok(())
+}
+
+/// Optional features never block a plugin. Without consent or network they stay unavailable.
+pub(super) async fn select_optional_dependencies(
+    optional: crate::plugin_store::OptionalDependencies,
+    owner: &WeakEntity<Workspace>,
+    origin: &PluginOrigin,
+    archive: &Path,
+    cx: &mut AsyncWindowContext,
+) -> Vec<String> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        use std::collections::HashSet;
+        let requested = optional.downloadable().to_vec();
         if requested.is_empty() {
-            return Ok(true);
+            return optional.automatic(|_| false);
+        }
+        if crate::plugin_store::archive_is_accepted(archive)
+            && let Err(error) =
+                install_platform_modules(requested.clone(), owner, origin, &[archive.to_owned()], cx)
+                    .await
+        {
+            log::warn!("Optional plugin libraries are unavailable: {error:#}");
+        }
+        let present = cx
+            .background_spawn(async move {
+                requested
+                    .into_iter()
+                    .filter(|key| {
+                        setup::missing_platform_modules(std::slice::from_ref(key))
+                            .is_ok_and(|missing| missing.is_empty())
+                    })
+                    .collect::<HashSet<_>>()
+            })
+            .await;
+        optional.automatic(|key| present.contains(key))
+    }
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    {
+        let _ = (owner, origin, archive, cx, optional.downloadable());
+        optional.automatic(|_| false)
+    }
+}
+
+async fn install_platform_modules(
+    requested: Vec<String>,
+    owner: &WeakEntity<Workspace>,
+    origin: &PluginOrigin,
+    archives: &[PathBuf],
+    cx: &mut AsyncWindowContext,
+) -> Result<()> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        if requested.is_empty() {
+            return Ok(());
         }
         let missing = cx
             .background_spawn(async move { setup::missing_platform_modules(&requested) })
             .await?;
         if missing.is_empty() {
-            return Ok(true);
+            return Ok(());
         }
         setup::ensure_installation_allowed()?;
         origin.check(owner, cx)?;
         ensure_archives_enabled(archives)?;
-        let detail = format!(
-            "Jzedi will download the libraries below and their dependencies from the verified catalog, check their SHA-256 digests and store them in your Jzedi runtime folder. Running plugin code requires separate approval.\n\n{}",
-            missing.join("\n"),
-        );
-        if cx
-            .prompt(
-                PromptLevel::Info,
-                "Install plugin platform libraries?",
-                Some(&detail),
-                &["Cancel", "Install Libraries"],
-            )
-            .await?
-            != 1
-        {
-            return Ok(false);
-        }
-        origin.check(owner, cx)?;
         use workspace::{Toast, notifications::NotificationId};
         let id = NotificationId::named("plugin-platform-libraries".into());
         owner.update(cx, |workspace, cx| {
@@ -455,9 +508,48 @@ pub(super) async fn prepare_platform_modules(
         result?;
     }
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-    let _ = (dependencies, owner, origin, archives, cx);
+    let _ = (requested, owner, origin, archives, cx);
+    Ok(())
+}
+
+fn all_accepted(archives: &[PathBuf]) -> bool {
+    archives
+        .iter()
+        .all(|archive| crate::plugin_store::archive_is_accepted(archive))
+}
+
+/// Keep the answer for installed plugins. A failed write only means asking again.
+fn remember_acceptance(archives: &[PathBuf]) {
+    for archive in archives {
+        if let Err(error) = crate::plugin_store::accept_archive(archive) {
+            log::warn!("Could not remember that this plugin is trusted: {error:#}");
+        }
+    }
+}
+
+/// Ask once per plugin. Installation from the store already counts as consent.
+pub(super) async fn confirm_archives(
+    title: &str,
+    detail: &str,
+    action: &str,
+    archives: &[PathBuf],
+    cx: &mut AsyncWindowContext,
+) -> Result<bool> {
+    if all_accepted(archives) {
+        return Ok(true);
+    }
+    if cx
+        .prompt(PromptLevel::Warning, title, Some(detail), &["Cancel", action])
+        .await?
+        != 1
+    {
+        return Ok(false);
+    }
+    remember_acceptance(archives);
     Ok(true)
 }
+
+const JAVA_NOTICE: &str = "This plugin runs with your account permissions. It receives the project information shown above and your clicks, can use the network and start local tools. Java is not sandboxed. Jzedi downloads the verified Java components it needs. Only open plugins you trust.";
 
 fn window_project_root(project: &Project, cx: &App) -> Option<PathBuf> {
     let mut directories = project.visible_worktrees(cx).filter_map(|tree| {
@@ -572,9 +664,7 @@ pub(crate) fn launch(
                 let optional = crate::plugin_store::OptionalDependencies::for_plugin(plan.manifest(), &candidates);
                 Ok::<_, anyhow::Error>((plan, candidates, optional))
             }).await?;
-            let Some(selected) = crate::plugin_store::choose_optional_dependencies(optional, cx).await? else {
-                return Ok(());
-            };
+            let selected = select_optional_dependencies(optional, &owner, &origin, &path, cx).await;
             let plan = cx.background_spawn(async move {
                 let dependencies = WindowDependencies::resolve_with_optional(plan.manifest(), candidates, &selected)?;
                 plan.with_dependencies(dependencies)
@@ -621,14 +711,8 @@ pub(crate) fn launch(
             let project_notice = project_root.as_ref().map_or_else(String::new, |root| {
                 format!("\nProject directory and live list of changed tracked paths: {}", root.display())
             });
-            let idle = potpourri::bridge::windows::shared_idle_timeout(&spec);
-            let lifetime = if idle.is_zero() {
-                "The shared Services JVM stops when its last window closes.".to_owned()
-            } else {
-                format!("The shared JVM stops {} seconds after its last window closes.", idle.as_secs())
-            };
             let detail = format!(
-                "{}\n{entry_points}{dependency_notice}{project_notice}\n\nJava runs with your account permissions and receives the project information shown above and button clicks. A shared JVM lets other trusted plugins in this app access the same process, including across projects. {lifetime} Only share plugins you trust together. The commands option allows the plugin and its dependencies to launch local tools in a dedicated JVM. Java itself is not sandboxed.",
+                "{}\n{entry_points}{dependency_notice}{project_notice}\n\n{JAVA_NOTICE}",
                 path.display()
             );
             let archives: Vec<_> = std::iter::once(path.as_path()).chain(dependencies.paths())
@@ -636,21 +720,30 @@ pub(crate) fn launch(
             origin.check(&owner, cx)?;
             ensure_archives_enabled(&archives)?;
             let prompt_name = format!("Open {}?", spec.id);
-            let answers = ["Cancel", "Open Separately", "Share JVM", "Open with Commands"];
             #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-preview"))]
-            let prompt = cx.update(|window, cx| {
-                live_qa::arm_launch_prompt(window, cx, &spec.id, project_root.as_deref(), &archives)?;
-                Ok::<_, anyhow::Error>(
-                    window.prompt(PromptLevel::Warning, &prompt_name, Some(&detail), &answers, cx)
-                )
+            let fixture = cx.update(|window, cx| {
+                let mode = live_qa::arm_launch_prompt(window, cx, &spec.id, project_root.as_deref(), &archives)?;
+                Ok::<_, anyhow::Error>(mode.map(|mode| {
+                    (mode, window.prompt(PromptLevel::Warning, &prompt_name, Some(&detail), &["Cancel", "Open"], cx))
+                }))
             })??;
             #[cfg(not(all(target_os = "macos", debug_assertions, feature = "islands-preview")))]
-            let prompt = cx.prompt(PromptLevel::Warning, &prompt_name, Some(&detail), &answers);
-            let mode = match prompt.await? {
-                1 => WindowMode::Dedicated,
-                2 => WindowMode::Shared,
-                3 => WindowMode::DedicatedWithCommands,
-                _ => return Ok(()),
+            let fixture: Option<(WindowMode, futures::channel::oneshot::Receiver<usize>)> = None;
+            let mode = if let Some((mode, answer)) = fixture {
+                if answer.await? != 1 {
+                    return Ok(());
+                }
+                mode
+            } else {
+                if !confirm_archives(&prompt_name, &detail, "Open", &archives, cx).await? {
+                    return Ok(());
+                }
+                // Installed plugins share one JVM. A file picked by hand stays on its own.
+                if archives.iter().all(|archive| crate::plugin_store::archive_is_installed(archive)) {
+                    WindowMode::Installed
+                } else {
+                    WindowMode::DedicatedWithCommands
+                }
             };
             origin.check(&owner, cx)?;
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -662,44 +755,29 @@ pub(crate) fn launch(
                     setup::ensure_installation_allowed()?;
                     origin.check(&owner, cx)?;
                     let optional = prerequisites.can_skip_libraries();
-                    let detail = if optional {
-                        format!(
-                            "Some plugins require {missing} for Kotlin, Swing and logging. Jzedi can download and verify them in your runtime folder. You can also try opening the window with the current runtime."
-                        )
-                    } else {
-                        format!(
-                            "Jzedi needs {missing} for this window. It will download and verify the missing components, install them in your Jzedi runtime folder, and then open the window."
-                        )
-                    };
-                    let mut choices = vec!["Cancel", "Install and Open"];
-                    if optional {
-                        choices.push("Open Without Libraries");
-                    }
-                    let choice = cx.prompt(PromptLevel::Info, "Install tool window requirements?", Some(&detail), &choices).await?;
-                    if choice == 1 {
-                        use workspace::{Toast, notifications::NotificationId};
-                        let id = NotificationId::named("tool-window-setup".into());
-                        owner.update(cx, |workspace, cx| {
-                            workspace.show_toast(Toast::new(id.clone(), "Installing tool window requirements…"), cx);
-                        })?;
-                        let installation = origin.install(&owner, &archives, cx, move |authorize| prerequisites.install(authorize)).await;
-                        owner.update(cx, |workspace, cx| workspace.dismiss_notification(&id, cx))?;
-                        installation?;
-                    } else if !optional || choice != 2 {
-                        return Ok(());
+                    use workspace::{Toast, notifications::NotificationId};
+                    let id = NotificationId::named("tool-window-setup".into());
+                    owner.update(cx, |workspace, cx| {
+                        workspace.show_toast(Toast::new(id.clone(), format!("Installing {missing}…")), cx);
+                    })?;
+                    let installation = origin.install(&owner, &archives, cx, move |authorize| prerequisites.install(authorize)).await;
+                    owner.update(cx, |workspace, cx| workspace.dismiss_notification(&id, cx))?;
+                    match installation {
+                        // A running process keeps the class path it started with.
+                        Ok(()) => potpourri::bridge::windows::renew_installed_process(),
+                        Err(error) if optional => log::warn!("Opening without the desktop plugin libraries: {error:#}"),
+                        Err(error) => return Err(error),
                     }
                 }
             }
-            if !prepare_platform_modules(dependencies, &owner, &origin, &archives, cx).await? {
-                return Ok(());
-            }
+            prepare_platform_modules(dependencies, &owner, &origin, &archives, cx).await?;
             origin.check(&owner, cx)?;
             owner.update(cx, |workspace, cx| {
                 ensure!(trusted(workspace.project().read(cx), cx), "Project trust changed");
                 ensure!(window_project_root(workspace.project().read(cx), cx) == project_root, "Project directory changed");
                 Ok::<_, anyhow::Error>(())
             })??;
-            let shared = mode == WindowMode::Shared;
+            let shared = mode == WindowMode::Installed;
             ensure_archives_enabled(&archives)?;
             let factory = spec.clone();
             let root_for_session = project_root.clone();
@@ -2548,15 +2626,6 @@ impl Render for PluginPanel {
                         ),
                     )
                     .child(
-                        Label::new(if self.shared {
-                            "Shared JVM"
-                        } else {
-                            "Dedicated JVM"
-                        })
-                        .size(LabelSize::Small)
-                        .color(Color::Muted),
-                    )
-                    .child(
                         IconButton::new("close-plugin-window", IconName::Close)
                             .disabled(self.busy)
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -3717,7 +3786,7 @@ lhost/",
             progress_context: 0,
             settings_picker: Default::default(),
             focus: cx.focus_handle(),
-            dialog_focus: ProjectedDialogFocus::new(cx),
+            dialog_focus: super::ProjectedDialogFocus::new(cx),
             position: DockPosition::Bottom,
             title: "Fixture".into(),
             session: None,

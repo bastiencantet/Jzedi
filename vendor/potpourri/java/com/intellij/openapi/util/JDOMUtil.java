@@ -19,7 +19,8 @@ public final class JDOMUtil {
     private static void append(Element element, StringBuilder out, int depth) {
         if (depth >= 32) throw new IllegalArgumentException("Settings tree too deep");
         out.append('<').append(element.getName());
-        element.attributeValues().forEach((key, value) -> {
+        element.getAttributes().forEach(attribute -> {
+            String key = attribute.getName(), value = attribute.getValue();
             if (value.length() > LIMIT) throw new IllegalArgumentException("Settings value too large");
             out.append(' ').append(key).append("=\"");
             for (int i = 0; i < value.length(); i++) {

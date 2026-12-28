@@ -1334,6 +1334,8 @@ fn handle_open_request(request: OpenRequest, app_state: Arc<AppState>, cx: &mut 
                     log::error!("Error opening path: {err:#}");
                 }
             }
+            #[cfg(all(target_os = "macos", debug_assertions, feature = "modules-qa"))]
+            zed::preview_modules(_window, cx).await?;
             #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-search-qa"))]
             if let Some(capture) = branch_popup_qa {
                 capture.open(_window, cx).await?;

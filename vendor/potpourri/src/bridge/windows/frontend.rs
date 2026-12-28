@@ -697,6 +697,8 @@ mod tests {
         assert!(peer.graph(&b).is_ok());
 
         let resources = super::super::WindowResources {
+            installed: None,
+            services: false,
             closing: b.closing.clone(),
             _directory: tempfile::tempdir()?,
             _generation: None,

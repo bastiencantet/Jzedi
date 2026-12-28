@@ -48,6 +48,11 @@ impl IconButton {
         this
     }
 
+    pub(crate) fn compact_rail(mut self) -> Self {
+        self.base.compact_rail = true;
+        self
+    }
+
     pub fn height(mut self, height: impl Into<DefiniteLength>) -> Self {
         self.base = self.base.height(height.into());
         self
@@ -247,6 +252,8 @@ impl RenderOnce for IconButton {
 
         let icon_color = if is_disabled {
             Color::Disabled
+        } else if self.base.compact_rail && !window.is_window_active() {
+            Color::Custom(cx.theme().colors().icon_muted)
         } else if is_selected {
             let style = self.selected_style.unwrap_or(self.base.style);
             self.selected_icon_color.unwrap_or_else(|| {

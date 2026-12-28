@@ -5,6 +5,7 @@ use std::{
     process::Command,
 };
 
+const PLATFORM_PIN: &str = "platform.sha256";
 const BUNDLE_FILES: [&str; 3] = ["java.jar", "demo.jar", "bridge.sha256"];
 
 fn java_sources(source: &Path) -> io::Result<Vec<PathBuf>> {
@@ -71,9 +72,33 @@ pub(crate) fn reuse_bundle(root: &Path, bundle: &Path, out: &Path) -> io::Result
             "Bridge sources or prepared JARs have changed",
         ));
     }
+    let platform = platform_pin(bundle, &java)?;
+    fs::write(out.join(PLATFORM_PIN), platform)?;
     fs::write(out.join("java.jar"), java)?;
     fs::write(out.join("demo.jar"), demo)?;
     fs::write(out.join("bridge.sha256"), expected)
+}
+
+/// Digest of the platform archive resolved against these exact bridge bytes, if the bundle has one.
+pub(crate) fn platform_pin(bundle: &Path, java: &[u8]) -> io::Result<String> {
+    let record = match fs::read_to_string(bundle.join(PLATFORM_PIN)) {
+        Ok(record) => record,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(error) => return Err(error),
+    };
+    let digest = |text: &str| {
+        text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    match record.split_whitespace().collect::<Vec<_>>()[..] {
+        [platform, bridge]
+            if digest(platform) && format!("{:x}", Sha256::digest(java)) == bridge =>
+        {
+            Ok(platform.to_owned())
+        }
+        _ => Err(io::Error::other(
+            "The platform library was resolved against another bridge",
+        )),
+    }
 }
 
 fn compile(source: &Path, destination: &Path, classpath: &Path) {
@@ -99,12 +124,14 @@ fn main() {
     let root = Path::new(".");
     if let Some(directory) = env::var_os("POTPOURRI_PREBUILT_BRIDGE") {
         let bundle = PathBuf::from(directory);
-        for name in BUNDLE_FILES {
+        for name in BUNDLE_FILES.into_iter().chain([PLATFORM_PIN]) {
             println!("cargo:rerun-if-changed={}", bundle.join(name).display());
         }
         reuse_bundle(root, &bundle, &out).expect("Cannot reuse the prepared PotPourri bridge");
         return;
     }
+    // Only a prepared bundle can name a platform library for its bridge.
+    fs::write(out.join(PLATFORM_PIN), "").expect("Write platform placeholder");
     let available = Command::new("javac")
         .arg("-version")
         .output()

@@ -5,7 +5,7 @@ import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.project.Project;
 import com.intellij.util.messages.MessageBus;
 
-public interface ComponentManager extends Disposable {
+public interface ComponentManager extends Disposable, com.intellij.openapi.extensions.AreaInstance {
     @Override default void dispose() {}
 
     <T> T getService(Class<T> type);

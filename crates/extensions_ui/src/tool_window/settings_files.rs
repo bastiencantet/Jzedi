@@ -453,6 +453,7 @@ impl PluginPanel {
 
 #[cfg(test)]
 mod tests {
+    use core::prelude::v1::test;
     use super::*;
 
     #[gpui::test]

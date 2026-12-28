@@ -10,7 +10,9 @@ mod view;
 use anyhow::{Result, ensure};
 use futures::AsyncReadExt;
 use gpui::*;
-pub(crate) use market::archive_is_enabled;
+pub(crate) use market::{
+    accept_archive, archive_is_accepted, archive_is_enabled, archive_is_installed,
+};
 use market::{Installed, Listing, Page};
 #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-preview"))]
 pub use qa::MarketplaceInstallPreview;
@@ -98,71 +100,16 @@ impl OptionalDependencies {
             .collect()
     }
 
-    fn choices(&self) -> Vec<&'static str> {
-        let mut choices = vec!["Use Required Dependencies"];
-        if !self.installed.is_empty() {
-            choices.push("Include Installed Optional Dependencies");
-        }
-        if !self.downloadable.is_empty() {
-            choices.push("Include All and Review Downloads");
-        }
-        choices.push("Cancel");
-        choices
+    /// Optional features follow the installed plugins, as in a JetBrains IDE.
+    /// Catalog libraries count only when `available` confirms them.
+    pub(crate) fn automatic(self, available: impl Fn(&str) -> bool) -> Vec<String> {
+        let catalog = self.downloadable.into_iter().filter(|key| available(key));
+        self.installed.into_iter().chain(catalog).collect()
     }
 
-    fn selected(mut self, index: usize) -> Option<Vec<String>> {
-        if index == 0 {
-            return Some(Vec::new());
-        }
-        if !self.installed.is_empty() && index == 1 {
-            return Some(self.installed);
-        }
-        if !self.downloadable.is_empty() && index == 1 + usize::from(!self.installed.is_empty()) {
-            self.installed.append(&mut self.downloadable);
-            return Some(self.installed);
-        }
-        None
+    pub(crate) fn downloadable(&self) -> &[String] {
+        &self.downloadable
     }
-}
-
-pub(crate) async fn choose_optional_dependencies(
-    optional: OptionalDependencies,
-    cx: &mut AsyncWindowContext,
-) -> Result<Option<Vec<String>>> {
-    if optional.installed.is_empty() && optional.downloadable.is_empty() {
-        return Ok(Some(Vec::new()));
-    }
-    let mut detail = String::new();
-    for (heading, providers) in [
-        ("Installed optional providers", &optional.installed),
-        (
-            "Available from the verified catalog",
-            &optional.downloadable,
-        ),
-    ] {
-        if providers.is_empty() {
-            continue;
-        }
-        let displayed = providers.len().min(12);
-        detail.push_str(&format!("{heading}\n{}", providers[..displayed].join("\n")));
-        if providers.len() > displayed {
-            detail.push_str(&format!("\n(+{} more)", providers.len() - displayed));
-        }
-        detail.push_str("\n\n");
-    }
-    if !optional.downloadable.is_empty() {
-        detail.push_str("You will be asked before any download.");
-    }
-    let choices = optional.choices();
-    let choice = cx
-        .prompt(
-            PromptLevel::Info,
-            "Include optional plugin dependencies?",
-            Some(detail.trim_end()),
-            &choices,
-        )
-        .await?;
-    Ok(optional.selected(choice))
 }
 
 #[cfg(test)]
@@ -203,36 +150,22 @@ mod optional_dependency_tests {
     }
 
     #[test]
-    fn installed_and_catalog_choices_are_distinct_and_cancel_never_selects_anything() {
-        for installed in [true, false] {
-            for downloadable in [true, false] {
-                let plan = || OptionalDependencies {
-                    installed: if installed {
-                        vec!["local".into()]
-                    } else {
-                        Vec::new()
-                    },
-                    downloadable: if downloadable {
-                        vec!["catalog".into()]
-                    } else {
-                        Vec::new()
-                    },
-                    unavailable: Vec::new(),
-                };
-                let choices = plan().choices();
-                assert_eq!(plan().selected(0), Some(Vec::new()));
-                assert_eq!(plan().selected(choices.len() - 1), None);
-                assert_eq!(plan().selected(usize::MAX), None);
-                if installed {
-                    assert_eq!(plan().selected(1), Some(vec!["local".into()]));
-                }
-                if downloadable {
-                    let mut expected = plan().installed;
-                    expected.push("catalog".into());
-                    assert_eq!(plan().selected(choices.len() - 2), Some(expected));
-                }
-            }
-        }
+    fn optional_features_use_every_local_provider_without_asking() {
+        let plan = || OptionalDependencies {
+            installed: vec!["plugin:local".into()],
+            downloadable: vec!["module:present".into(), "module:absent".into()],
+            unavailable: vec!["plugin:missing".into()],
+        };
+        assert_eq!(plan().automatic(|_| false), ["plugin:local"]);
+        assert_eq!(
+            plan().automatic(|key| key == "module:present"),
+            ["plugin:local", "module:present"]
+        );
+        assert!(
+            OptionalDependencies::default()
+                .automatic(|_| true)
+                .is_empty()
+        );
     }
 }
 
@@ -671,6 +604,10 @@ impl Store {
         } else {
             client
         };
+        #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-preview"))]
+        let preview = self.qa_install.is_some();
+        #[cfg(not(all(target_os = "macos", debug_assertions, feature = "islands-preview")))]
+        let preview = false;
         self.busy = Some(match &operation {
             Operation::Install(i) | Operation::Update(i, _) => i.id,
             Operation::Remove(i) | Operation::SetEnabled(i, _) => i.id,
@@ -687,7 +624,9 @@ impl Store {
                 let confirmation = match &operation {
                     Operation::Remove(item) => Some((format!("Uninstall {}?", item.name), None, "Uninstall")),
                     Operation::Update(_, item) => Some((format!("Update {}?", item.name),
-                        Some("If a new version is installed, Jzedi closes plugin windows using the previous version and requests consent for future Java runs."), "Update")),
+                        Some("If a new version is installed, Jzedi closes plugin windows using the previous version."), "Update")),
+                    Operation::Install(item) if !preview => Some((format!("Install {}?", item.name),
+                        Some(INSTALL_NOTICE), "Install")),
                     _ => None,
                 };
                 if let Some((title, detail, action)) = confirmation
@@ -739,6 +678,8 @@ impl Store {
         .detach();
     }
 }
+
+const INSTALL_NOTICE: &str = "This plugin was not made by Jzedi. It runs with your account permissions in the same Java process as your other plugins, can use the network and start local tools, and can read and edit the projects you trust. Jzedi downloads the verified Java components it needs. You will not be asked again when it opens.\n\nOnly install plugins you trust.";
 
 enum Operation {
     Install(Listing),

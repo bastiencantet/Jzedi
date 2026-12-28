@@ -193,6 +193,9 @@ pub struct Installed {
     pub count: usize,
     #[serde(default)]
     pub disabled: bool,
+    /// The user agreed to run this plugin. Records from older versions ask once.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    accepted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     update_id: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -405,40 +408,86 @@ impl Installed {
 }
 
 pub(crate) fn archive_is_enabled(path: &Path) -> bool {
-    let folder = paths::data_dir().join("potpourri");
-    let folder = folder.canonicalize().unwrap_or(folder);
-    archive_is_enabled_in(&folder, path)
+    archive_is_enabled_in(&plugin_folder(), path)
 }
 
 fn archive_is_enabled_in(folder: &Path, path: &Path) -> bool {
+    match marketplace_archive(folder, path) {
+        Some((archive, id)) => enabled_record(folder, &archive, id).is_some(),
+        None => true,
+    }
+}
+
+/// The canonical path and Marketplace ID of an archive in Jzedi's plugin folder.
+fn marketplace_archive(folder: &Path, path: &Path) -> Option<(PathBuf, usize)> {
     let archive = if path.parent() == Some(folder) {
         path.to_owned()
-    } else if let Ok(actual) = path.canonicalize()
-        && actual.parent() == Some(folder)
-    {
-        actual
     } else {
-        return true;
+        path.canonicalize()
+            .ok()
+            .filter(|actual| actual.parent() == Some(folder))?
     };
-    let Some(id) = archive
+    let id = archive
         .file_name()
         .and_then(|name| name.to_str())
         .and_then(|name| name.strip_prefix("market-")?.strip_suffix(".zip"))
-        .and_then(|name| name.split('-').next()?.parse::<usize>().ok())
-    else {
-        return true;
+        .and_then(|name| name.split('-').next()?.parse::<usize>().ok())?;
+    Some((archive, id))
+}
+
+fn enabled_record(folder: &Path, archive: &Path, id: usize) -> Option<Installed> {
+    if !archive.is_file() {
+        return None;
+    }
+    let data = std::fs::read(folder.join(format!("installed/{id}.json"))).ok()?;
+    serde_json::from_slice::<Installed>(&data)
+        .ok()
+        .filter(|item| {
+            item.id == id
+                && !item.theme
+                && !item.disabled
+                && archive_path(folder, id, item.archive_digest.as_deref()).as_deref()
+                    == Some(archive)
+        })
+}
+
+fn plugin_folder() -> PathBuf {
+    let folder = paths::data_dir().join("potpourri");
+    folder.canonicalize().unwrap_or(folder)
+}
+
+/// True for an enabled plugin from the Marketplace, as opposed to a file the user picked.
+pub(crate) fn archive_is_installed(path: &Path) -> bool {
+    let folder = plugin_folder();
+    marketplace_archive(&folder, path)
+        .is_some_and(|(archive, id)| enabled_record(&folder, &archive, id).is_some())
+}
+
+pub(crate) fn archive_is_accepted(path: &Path) -> bool {
+    archive_is_accepted_in(&plugin_folder(), path)
+}
+
+fn archive_is_accepted_in(folder: &Path, path: &Path) -> bool {
+    marketplace_archive(folder, path)
+        .and_then(|(archive, id)| enabled_record(folder, &archive, id))
+        .is_some_and(|record| record.accepted)
+}
+
+/// Remember the answer for this plugin. A file picked by the user is accepted once only.
+pub(crate) fn accept_archive(path: &Path) -> Result<()> {
+    accept_archive_in(&plugin_folder(), path)
+}
+
+fn accept_archive_in(folder: &Path, path: &Path) -> Result<()> {
+    let Some((archive, id)) = marketplace_archive(folder, path) else {
+        return Ok(());
     };
-    archive.is_file()
-        && std::fs::read(folder.join(format!("installed/{id}.json")))
-            .ok()
-            .and_then(|data| serde_json::from_slice::<Installed>(&data).ok())
-            .is_some_and(|item| {
-                item.id == id
-                    && !item.theme
-                    && !item.disabled
-                    && archive_path(folder, id, item.archive_digest.as_deref()).as_ref()
-                        == Some(&archive)
-            })
+    let receipts = folder.join("installed");
+    let _lock = lock_receipt(&receipts, id)?;
+    let mut record = enabled_record(folder, &archive, id)
+        .context("The Marketplace plugin is disabled or unavailable")?;
+    record.accepted = true;
+    set_activation(&receipts.join(format!("{id}.json")), record, true)
 }
 
 pub async fn install(
@@ -543,6 +592,8 @@ async fn replace(
         theme: false,
         count: 0,
         disabled: false,
+        // The store asks before a first installation. An update keeps the earlier answer.
+        accepted: true,
         update_id: Some(update.id),
         archive_digest: None,
     };
@@ -589,6 +640,7 @@ async fn replace(
             return Ok(None);
         }
         record.disabled = current.disabled;
+        record.accepted = current.accepted;
         record.archive_digest = Some(format!("{:x}", Sha256::digest(&contents)));
         let replacement = record.path();
         let durable = publish_update(&record.receipt(), &replacement, &record, &contents)?;
@@ -715,6 +767,38 @@ mod tests {
     }
 
     #[test]
+    fn acceptance_is_stored_once_and_only_for_the_installed_archive() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let folder = directory.path().canonicalize()?;
+        let archive = folder.join("market-42.zip");
+        let receipt = folder.join("installed/42.json");
+        let picked = folder.join("elsewhere.zip");
+        std::fs::create_dir_all(folder.join("installed"))?;
+        std::fs::write(&archive, b"fixture")?;
+        std::fs::write(&picked, b"fixture")?;
+        std::fs::write(
+            &receipt,
+            br#"{"id":42,"name":"Fixture","version":"1","theme":false,"count":1}"#,
+        )?;
+        assert!(!archive_is_accepted_in(&folder, &archive));
+
+        accept_archive_in(&folder, &archive)?;
+        assert!(archive_is_accepted_in(&folder, &archive));
+        accept_archive_in(&folder, &picked)?;
+        assert!(!archive_is_accepted_in(&folder, &picked));
+        assert!(!archive_is_accepted_in(&folder, &folder.join("market-7.zip")));
+
+        let record: Installed = serde_json::from_slice(&std::fs::read(&receipt)?)?;
+        set_activation(&receipt, record, false)?;
+        assert!(!archive_is_accepted_in(&folder, &archive));
+        assert!(accept_archive_in(&folder, &archive).is_err());
+        let record: Installed = serde_json::from_slice(&std::fs::read(&receipt)?)?;
+        set_activation(&receipt, record, true)?;
+        assert!(archive_is_accepted_in(&folder, &archive));
+        Ok(())
+    }
+
+    #[test]
     fn marketplace_install_recovers_an_interrupted_publication() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path();
@@ -727,6 +811,7 @@ mod tests {
             theme: false,
             count: 1,
             disabled: false,
+            accepted: false,
             update_id: None,
             archive_digest: None,
         };

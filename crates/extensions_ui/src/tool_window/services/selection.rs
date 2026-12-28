@@ -408,6 +408,7 @@ impl DocumentViewport {
 
 #[cfg(test)]
 mod tests {
+    use core::prelude::v1::test;
     use super::*;
     use crate::tool_window::ServicesDocumentScrolls;
     use std::{cell::Cell, num::NonZeroU64, rc::Rc};

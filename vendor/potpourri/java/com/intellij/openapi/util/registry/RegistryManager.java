@@ -32,6 +32,7 @@ public interface RegistryManager {
 
     default String stringValue(String key, String fallback) {
         var value = ApplicationManager.declaredValueForCaller("@registryKey:" + key);
+        if (value == null) value = potpourri.PlatformLibrary.registryDefault(key);
         return value == null ? fallback : value;
     }
 

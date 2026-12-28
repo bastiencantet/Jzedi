@@ -114,8 +114,8 @@ public final class EditorImpl extends UserDataHolderBase implements EditorEx {
     public VirtualFile getVirtualFile() { return file; }
     public JComponent getComponent() { return component; }
     public EditorComponentImpl getContentComponent() { return text; }
-    public JScrollPane getScrollPane() { return scroll; }
-    public EditorGutterComponentEx getGutterComponentEx() { return gutter; }
+    @Override public JScrollPane getScrollPane() { return scroll; }
+    @Override public EditorGutterComponentEx getGutterComponentEx() { return gutter; }
     @Override public void setViewer(boolean value) {
         viewer = value;
         updateEditability();

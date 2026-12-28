@@ -15,14 +15,25 @@ import java.util.Objects;
 public class LanguageExtension<T> {
     private final String prefix;
     private final Class<T> contract;
+    private final T fallback;
 
     public LanguageExtension(String point) {
-        this(point, null);
+        this(point, null, null);
+    }
+
+    /** The default applies when no language in the hierarchy has an extension. */
+    public LanguageExtension(String point, T defaultImplementation) {
+        this(point, null, defaultImplementation);
     }
 
     protected LanguageExtension(String point, Class<T> contract) {
+        this(point, contract, null);
+    }
+
+    private LanguageExtension(String point, Class<T> contract, T fallback) {
         prefix = "@" + Objects.requireNonNull(point) + ":";
         this.contract = contract;
+        this.fallback = fallback;
     }
 
     protected final String declaredImplementation(Language language) {
@@ -43,14 +54,14 @@ public class LanguageExtension<T> {
         if (contract != null) {
             // Typed single-valued points keep the existing declaration and conflict rules.
             String implementation = declaredImplementation(language);
-            return implementation == null ? null : load(application, loader, implementation);
+            return implementation == null ? fallback : load(application, loader, implementation);
         }
 
         for (String id : languageKeys(language)) {
             var candidates = extensionsFor(application, loader, id);
             if (!candidates.isEmpty()) return candidates.get(0);
         }
-        return null;
+        return fallback;
     }
 
     public List<T> allForLanguage(Language language) {

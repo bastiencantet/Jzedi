@@ -67,6 +67,8 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
         "Window",
         [
             Menu::new("Tools").items([
+                MenuItem::action("IDE Modules…", super::jzedi_modules::OpenModules),
+                MenuItem::separator(),
                 MenuItem::action("Terminal", terminal_panel::Toggle),
                 MenuItem::action("Extensions", zed_actions::Extensions::default()),
                 MenuItem::action("Plugin Marketplace", extensions_ui::OpenPluginStore),

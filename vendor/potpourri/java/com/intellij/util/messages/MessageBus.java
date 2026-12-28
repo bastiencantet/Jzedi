@@ -20,6 +20,7 @@ public interface MessageBus extends Disposable {
     default SimpleMessageBusConnection connect(kotlinx.coroutines.CoroutineScope scope) {
         return ScopeConnection.bind(this, scope);
     }
+    default SimpleMessageBusConnection simpleConnect() { return connect(); }
     <L> L syncPublisher(Topic<L> topic);
     static MessageBus create() { return create(ignored -> List.of()); }
     static MessageBus create(Function<Class<?>, List<Object>> declared) {

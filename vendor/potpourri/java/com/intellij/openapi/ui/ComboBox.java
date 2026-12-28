@@ -1,11 +1,13 @@
 package com.intellij.openapi.ui;
 
+import java.awt.Dimension;
 import java.util.Objects;
 import javax.swing.ComboBoxModel;
 import javax.swing.JComboBox;
 
 public class ComboBox<E> extends JComboBox<E> {
     private boolean restoringEditor;
+    private int minimumAndPreferredWidth = -1;
 
     public ComboBox() {}
     public ComboBox(E[] items) { super(items); }
@@ -35,7 +37,22 @@ public class ComboBox<E> extends JComboBox<E> {
         super.setSelectedItem(item);
     }
 
+    public void setMinimumAndPreferredWidth(int width) {
+        minimumAndPreferredWidth = width;
+        revalidate();
+    }
+
+    @Override public Dimension getPreferredSize() {
+        var size = super.getPreferredSize();
+        return minimumAndPreferredWidth < 0 ? size : new Dimension(minimumAndPreferredWidth, size.height);
+    }
+
+    @Override public Dimension getMinimumSize() {
+        var size = super.getMinimumSize();
+        return minimumAndPreferredWidth < 0 ? size : new Dimension(minimumAndPreferredWidth, size.height);
+    }
+
     private void setWidth(int width) {
-        if (width > 0) setPreferredSize(new java.awt.Dimension(width, getPreferredSize().height));
+        if (width > 0) setPreferredSize(new Dimension(width, getPreferredSize().height));
     }
 }

@@ -37,6 +37,10 @@ export default class JzediVitestReporter {
     for (const module of modules) {
       if (!isAbsolute(module.moduleId)) continue;
       const specs = (this.specifications ?? []).filter(spec => spec.taskId === module.id);
+      // Vitest reports unselected siblings as skipped on line-scoped reruns.
+      // Keep genuine skips on full runs and never hide unexpected executions.
+      const lines = specs.length === 1 && specs[0].testLines?.length
+        ? new Set(specs[0].testLines) : null;
       const tests = [...module.children.allTests()];
       const positions = new Map();
       for (const test of tests) {
@@ -47,6 +51,7 @@ export default class JzediVitestReporter {
         const result = test.result();
         if (!['failed', 'passed', 'skipped'].includes(result.state)) continue;
         const { line, column } = test.location ?? {};
+        if (lines && result.state === 'skipped' && !lines.has(line)) continue;
         const duration = result.state === 'skipped' ? undefined : test.diagnostic?.()?.duration;
         const durationMs = Number.isFinite(duration) && duration >= 0 && duration <= 0xffffffff
           ? Math.round(duration)

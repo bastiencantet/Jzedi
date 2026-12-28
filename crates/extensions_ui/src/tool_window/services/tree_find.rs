@@ -320,6 +320,7 @@ fn navigate(
 
 #[cfg(test)]
 mod tests {
+    use core::prelude::v1::test;
     use super::*;
     use std::cell::Cell;
 

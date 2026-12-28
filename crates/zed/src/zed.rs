@@ -1,6 +1,9 @@
 mod app_menus;
 pub mod edit_prediction_registry;
 mod jzedi_menus;
+mod jzedi_modules;
+#[cfg(all(target_os = "macos", debug_assertions, feature = "modules-qa"))]
+pub(crate) use jzedi_modules::preview_modules;
 #[cfg(target_os = "macos")]
 pub(crate) mod mac_only_instance;
 mod migrate;
@@ -918,6 +921,7 @@ fn register_actions(
     _: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
+    jzedi_modules::register(workspace, cx);
     workspace
         .register_action(|_, _: &OpenDocs, _, cx| cx.open_url(DOCS_URL))
         .register_action(|_, _: &OpenStatusPage, _, cx| cx.open_url(STATUS_URL))

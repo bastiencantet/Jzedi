@@ -143,15 +143,42 @@ public final class ApplicationManager extends com.intellij.openapi.util.UserData
             throw new IllegalStateException("Cannot upgrade a read action to a write action");
         }
         writeIntent.lock();
-        access.writeLock().lock();
         try {
+            // A stale result must not announce a write action that never runs.
             if (expectedRevision != null && revision != expectedRevision) return false;
-            try { com.intellij.lang.LightTreeEdit.run(null, null, operation); }
-            finally { revision++; }
+            announce(operation, ApplicationListener::beforeWriteActionStart);
+            access.writeLock().lock();
+            try {
+                announce(operation, ApplicationListener::writeActionStarted);
+                try { com.intellij.lang.LightTreeEdit.run(null, null, operation); }
+                finally {
+                    revision++;
+                    announce(operation, ApplicationListener::writeActionFinished);
+                }
+            } finally {
+                access.writeLock().unlock();
+                announce(operation, ApplicationListener::afterWriteActionFinished);
+            }
             return true;
         } finally {
-            access.writeLock().unlock();
             writeIntent.unlock();
+        }
+    }
+
+    private final java.util.concurrent.CopyOnWriteArrayList<ApplicationListener> applicationListeners =
+            new java.util.concurrent.CopyOnWriteArrayList<>();
+
+    @Override public void addApplicationListener(ApplicationListener listener, com.intellij.openapi.Disposable parent) {
+        applicationListeners.add(Objects.requireNonNull(listener));
+        com.intellij.openapi.util.Disposer.register(parent, () -> applicationListeners.remove(listener));
+    }
+
+    private void announce(Object action, java.util.function.BiConsumer<ApplicationListener, Object> event) {
+        for (var listener : applicationListeners) {
+            try { event.accept(listener, action); }
+            catch (RuntimeException | LinkageError failure) {
+                com.intellij.openapi.diagnostic.Logger.getInstance(ApplicationManager.class).error(failure);
+            }
         }
     }
 
@@ -527,7 +554,10 @@ public final class ApplicationManager extends com.intellij.openapi.util.UserData
                         com.intellij.platform.ide.productMode.IdeProductMode.getInstance()));
             }
         }
-        if (implementation == null && type.isInterface()) return null;
+        if (implementation == null && module == null)
+            implementation = potpourri.PlatformLibrary.service(project != null, type.getName());
+        // An optional module can leave its service without an implementation. Callers expect null then.
+        if (implementation == null && java.lang.reflect.Modifier.isAbstract(type.getModifiers())) return null;
         if (cache.containsKey(type)) {
             if (cache.get(type) == null) throw new IllegalStateException("Circular service initialization: " + type.getName());
             return type.cast(cache.get(type));

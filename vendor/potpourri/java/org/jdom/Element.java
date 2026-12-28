@@ -5,7 +5,7 @@ import java.util.*;
 /** Attribute and child nodes used by the in-memory settings serializer. */
 public class Element {
     private String name;
-    private final Map<String, String> attributes = new LinkedHashMap<>();
+    private final Map<String, Attribute> attributes = new LinkedHashMap<>();
     private final List<Element> children = new ArrayList<>();
     private Element parent;
 
@@ -24,12 +24,19 @@ public class Element {
     }
     public Element setAttribute(String key, String value) {
         if (!key.matches("[a-zA-Z_][a-zA-Z0-9_.-]*")) throw new IllegalArgumentException("Invalid attribute name");
-        attributes.put(key, Objects.requireNonNull(value));
+        var known = attributes.get(key);
+        if (known == null) attributes.put(key, new Attribute(key, value));
+        else known.setValue(value);
         return this;
     }
-    public String getAttributeValue(String key) { return attributes.get(key); }
-    public String getAttributeValue(String key, String fallback) { return attributes.getOrDefault(key, fallback); }
-    public Map<String, String> attributeValues() { return Collections.unmodifiableMap(attributes); }
+    public String getAttributeValue(String key) { return getAttributeValue(key, null); }
+    public String getAttributeValue(String key, String fallback) {
+        var attribute = attributes.get(key);
+        return attribute == null ? fallback : attribute.getValue();
+    }
+    public Attribute getAttribute(String key) { return attributes.get(key); }
+    public List<Attribute> getAttributes() { return List.copyOf(attributes.values()); }
+    public boolean hasAttributes() { return !attributes.isEmpty(); }
     public Element addContent(Element child) {
         if (child.parent != null) throw new IllegalArgumentException("Element already has a parent");
         for (Element ancestor = this; ancestor != null; ancestor = ancestor.parent)
@@ -44,7 +51,7 @@ public class Element {
     }
     @Override public Element clone() {
         var copy = new Element(name);
-        copy.attributes.putAll(attributes);
+        attributes.forEach((key, attribute) -> copy.setAttribute(key, attribute.getValue()));
         for (var child : children) copy.addContent(child.clone());
         return copy;
     }

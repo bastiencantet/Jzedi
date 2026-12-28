@@ -27,12 +27,20 @@ pub fn icon_button(id: impl Into<ElementId>) -> ButtonLike {
         .width(scaled(COMPACT_HEIGHT))
 }
 
-pub fn main_icon_button(id: impl Into<ElementId>) -> ButtonLike {
+pub fn main_button_size(cx: &App) -> Rems {
+    if compact_islands(cx) {
+        scaled(28.)
+    } else {
+        MAIN_BUTTON_SIZE
+    }
+}
+
+pub fn main_icon_button(id: impl Into<ElementId>, cx: &App) -> ButtonLike {
     let button = icon_button(id);
     if cfg!(target_os = "macos") {
         button
-            .width(MAIN_BUTTON_SIZE)
-            .height(MAIN_BUTTON_SIZE.into())
+            .width(main_button_size(cx))
+            .height(main_button_size(cx).into())
     } else {
         button
     }
@@ -46,15 +54,31 @@ pub fn panel_button(id: impl Into<ElementId>, icon: IconName) -> IconButton {
         .width(scaled(COMPACT_HEIGHT))
 }
 
+pub fn compact_islands(cx: &App) -> bool {
+    cfg!(target_os = "macos")
+        && matches!(cx.theme().name.as_ref(), "Islands Dark" | "Islands Light")
+}
+
 pub fn rail_button(id: impl Into<ElementId>, icon: IconName, cx: &App) -> IconButton {
-    panel_button(id, icon)
-        .icon_size(IconSize::Custom(tool_window_rail_glyph_size(icon, cx)))
-        .width(MAIN_BUTTON_SIZE)
-        .height(MAIN_BUTTON_SIZE)
+    let button = panel_button(id, icon);
+    if compact_islands(cx) {
+        let color = crate::Color::Custom(cx.theme().colors().icon);
+        button
+            .compact_rail()
+            .icon_color(color)
+            .selected_icon_color(Some(color))
+            .height(scaled(COMPACT_HEIGHT))
+    } else {
+        button
+            .icon_size(IconSize::Custom(tool_window_rail_glyph_size(icon, cx)))
+            .width(MAIN_BUTTON_SIZE)
+            .height(MAIN_BUTTON_SIZE)
+    }
 }
 
 fn tool_window_rail_glyph_size(icon: IconName, cx: &App) -> Rems {
-    if matches!(cx.theme().name.as_ref(), "Islands Dark" | "Islands Light")
+    if !compact_islands(cx)
+        && matches!(cx.theme().name.as_ref(), "Islands Dark" | "Islands Light")
         && matches!(
             icon,
             IconName::IslandsProject
@@ -190,6 +214,13 @@ mod rail_tests {
         let (fixture, cx) = cx.add_window_view(|_, _| RailFixture(px(13.)));
         for name in [None, Some("Islands Light"), Some("Islands Dark")] {
             for (rem, button, regular, dedicated) in [(13., 30., 16., 20.), (19.5, 45., 24., 30.)] {
+                let compact = cfg!(target_os = "macos") && name.is_some();
+                let button = if compact {
+                    if rem == 13. { 24. } else { 36. }
+                } else {
+                    button
+                };
+                let dedicated = if compact { regular } else { dedicated };
                 fixture.update(cx, |fixture, cx| {
                     let theme = name.map_or_else(
                         || base_theme.clone(),
@@ -218,6 +249,9 @@ mod rail_tests {
                             IconName::IslandsTerminal,
                             if name.is_some() { dedicated } else { regular },
                         ),
+                        (IconName::IslandsStructure, regular),
+                        (IconName::IslandsAssistant, regular),
+                        (IconName::IslandsDebug, regular),
                         (IconName::ListTree, regular),
                         (IconName::TerminalAlt, regular),
                     ] {

@@ -313,7 +313,10 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
             handler.run();
         });
     }
-    private final DataOutputStream out;
+    private final DataOutputStream response;
+    private final java.io.ByteArrayOutputStream frame = new java.io.ByteArrayOutputStream();
+    private final DataOutputStream out = new DataOutputStream(frame);
+    private long frameRevision;
     private ShowSettingsUtil.Session settings;
     private ShowSettingsUtil.Session renderedSettings;
     static final int SETTINGS_CHOICE_RECORD = 29;
@@ -917,6 +920,8 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
                                      SettingsDictionaryFiles.Selection selection) {
         try {
             current.apply();
+            // Applied settings can rename a service without publishing an event.
+            if (serviceView != null) serviceView.requestRefresh();
             settings = null;
             if (approved != null) {
                 String path = selection.file().toString();
@@ -966,7 +971,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         this.id = id;
         stripeTitle = () -> id;
         this.project = project;
-        this.out = out;
+        this.response = out;
         this.manager = new ContentManagerImpl(() -> false, false, project, uiProjection::retire);
     }
     private volatile ToolWindowAnchor anchor = ToolWindowAnchor.LEFT;
@@ -1872,16 +1877,29 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     }
 
     private void snapshot() throws IOException {
+        // Updating an action can run an event loop. A dialog or an input from that loop sends its own
+        // frame, so the interrupted one starts again instead of mixing two sets of controls.
+        while (!completeSnapshot()) {}
+        frame.writeTo(response);
+        response.flush();
+        frame.reset();
+    }
+
+    private boolean completeSnapshot() throws IOException {
+        long revision = ++frameRevision;
+        frame.reset();
         var previous = renderedComponents;
         java.util.Set<Component> current = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
         renderedComponents = current;
         try {
             writeSnapshot();
+            if (frameRevision != revision) return false;
             if (projected && visible && !isDisposed()) {
                 if (renderedModal != null) uiProjection.showModal(current);
                 else uiProjection.show(current);
             } else uiProjection.hide();
             projectionInputCurrent = projected;
+            return true;
         } finally {
             renderedComponents = previous;
         }

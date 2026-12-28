@@ -806,13 +806,13 @@ impl LiveServicesProbe {
                 title: self.plan.window.clone(),
                 project: self.project.clone(),
                 archives: self.archives.clone(),
+                tools: self.plan.fixture_tools.is_some(),
                 ticket: ticket.clone(),
                 approved: self.approval.clone(),
             });
             install_prompt(
                 window_id,
                 &self.plan.window,
-                self.plan.fixture_tools.is_some(),
                 ticket,
                 self.approval.clone(),
                 cx,
@@ -1518,12 +1518,10 @@ impl Render for Consent {
 
 fn approved_answer(message: &str, expected: &str, answers: &[PromptButton]) -> bool {
     message == expected
-        && answers.iter().map(|button| button.label().as_str()).eq([
-            "Cancel",
-            "Open Separately",
-            "Share JVM",
-            "Open with Commands",
-        ])
+        && answers
+            .iter()
+            .map(|button| button.label().as_str())
+            .eq(["Cancel", "Open"])
 }
 
 struct LaunchGate {
@@ -1531,6 +1529,7 @@ struct LaunchGate {
     title: String,
     project: PathBuf,
     archives: Vec<PathBuf>,
+    tools: bool,
     ticket: Rc<Cell<bool>>,
     approved: Rc<Cell<bool>>,
 }
@@ -1545,18 +1544,19 @@ fn same_archives(actual: &[PathBuf], expected: &[PathBuf]) -> bool {
             .all(|(i, path)| actual.contains(path) && !expected[i + 1..].contains(path))
 }
 
+/// An authorized fixture always runs alone, even if its archive is an accepted plugin.
 pub(super) fn arm_launch_prompt(
     window: &Window,
     cx: &App,
     title: &str,
     project: Option<&Path>,
     archives: &[PathBuf],
-) -> Result<()> {
+) -> Result<Option<WindowMode>> {
     let Some(gate) = cx.try_global::<LaunchGate>() else {
-        return Ok(());
+        return Ok(None);
     };
     if window.window_handle().window_id() != gate.window {
-        return Ok(());
+        return Ok(None);
     }
     ensure!(
         !gate.approved.get()
@@ -1568,13 +1568,16 @@ pub(super) fn arm_launch_prompt(
         "The resolved Services launch did not match the authorized fixture"
     );
     gate.ticket.set(true);
-    Ok(())
+    Ok(Some(if gate.tools {
+        WindowMode::DedicatedWithCommands
+    } else {
+        WindowMode::Dedicated
+    }))
 }
 
 fn install_prompt(
     window_id: WindowId,
     title: &str,
-    tools: bool,
     ticket: Rc<Cell<bool>>,
     approval: Rc<Cell<bool>>,
     cx: &mut App,
@@ -1588,11 +1591,10 @@ fn install_prompt(
             && ticket.replace(false)
         {
             approval.set(true);
-            let mode = if tools { 3 } else { 1 };
             let view = cx.new(|cx| Consent(cx.focus_handle()));
             let response = view.clone();
             window.on_next_frame(move |_, cx| {
-                response.update(cx, |_, cx| cx.emit(PromptResponse(mode)))
+                response.update(cx, |_, cx| cx.emit(PromptResponse(1)))
             });
             handle.with_view(view, window, cx)
         } else {
@@ -2363,20 +2365,14 @@ mod tests {
     #[test]
     fn approval_rejects_other_prompts_or_changed_choices() {
         let title = "Open Services · Example?";
-        let choices = [
-            "Cancel",
-            "Open Separately",
-            "Share JVM",
-            "Open with Commands",
-        ]
-        .map(PromptButton::from);
+        let choices = ["Cancel", "Open"].map(PromptButton::from);
         assert!(approved_answer(title, title, &choices));
         assert!(!approved_answer(
             "Install plugin platform libraries?",
             title,
             &choices
         ));
-        assert!(!approved_answer(title, title, &choices[..3]));
+        assert!(!approved_answer(title, title, &choices[..1]));
     }
 
     #[test]

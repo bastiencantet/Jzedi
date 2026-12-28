@@ -63,6 +63,10 @@ public interface Application extends com.intellij.openapi.components.ComponentMa
         if (isDispatchThread()) throw new IllegalStateException("Expected a background thread");
     }
 
+    /** The listener is removed with its parent. */
+    void addApplicationListener(ApplicationListener listener, com.intellij.openapi.Disposable parent);
+
+    default boolean isCommandLine() { return false; }
     boolean holdsReadLock();
     boolean isWriteIntentLockAcquired();
 

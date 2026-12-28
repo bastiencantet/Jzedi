@@ -8,6 +8,9 @@ mod automatic;
 
 const CATALOG: &str = include_str!("runtime.tsv");
 const ON_DEMAND: &str = "on-demand:";
+/// Pinned when the bridge is built. Empty if the bridge has no resolved platform library.
+#[cfg(target_os = "macos")]
+const PLATFORM_DIGEST: &str = include_str!(concat!(env!("OUT_DIR"), "/platform.sha256"));
 pub(super) const MAX_PLATFORM_MODULES: usize = 8;
 
 // Runtime edges from the 262.12573.28 execution-service-view and kernel-backend
@@ -41,10 +44,108 @@ fn provides_module(family: &str, name: &str) -> bool {
         .is_some_and(|group| group.split(',').any(|module| module == name))
 }
 
+// A module and its transitive dependencies often name the same artifacts.
+// Keep every descriptor capability, but charge only maximal catalog groups.
+// The independent byte, file and classpath limits still apply during staging.
+pub(super) fn host_module_budget_fits(keys: &BTreeSet<String>) -> bool {
+    module_budget_fits(keys, CATALOG, false)
+}
+
+fn module_budget_fits(keys: &BTreeSet<String>, catalog: &str, include_parent: bool) -> bool {
+    if keys.len() <= MAX_PLATFORM_MODULES {
+        return true;
+    }
+    if keys.len() > 64 {
+        return false;
+    }
+    let mut groups = BTreeSet::new();
+    for key in keys {
+        let Some(name) = module_name(key) else {
+            return false;
+        };
+        let artifacts: BTreeSet<_> = catalog
+            .lines()
+            .enumerate()
+            .filter_map(|(index, line)| {
+                provides_module(line.split('\t').nth(4)?, name).then_some(index)
+            })
+            .collect();
+        if artifacts.is_empty() {
+            return false;
+        }
+        groups.insert(artifacts);
+    }
+    if group_count(&groups) <= MAX_PLATFORM_MODULES {
+        return true;
+    }
+    // A verified parent platform is a single installed closure. Only group
+    // artifacts it actually supplies. All copies still pay byte and slot costs.
+    if !include_parent {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    if catalog == CATALOG
+        && let Some(parent) = verified::parent_group()
+    {
+        groups.insert(parent.clone());
+        return group_count(&groups) <= MAX_PLATFORM_MODULES;
+    }
+    false
+}
+
+fn group_count(groups: &BTreeSet<BTreeSet<usize>>) -> usize {
+    groups
+        .iter()
+        .filter(|group| {
+            !groups
+                .iter()
+                .any(|other| other.len() > group.len() && group.is_subset(other))
+        })
+        .count()
+}
+
+pub(super) fn fits_distribution(keys: &BTreeSet<String>, mut slots: usize, mut bytes: u64) -> bool {
+    for line in CATALOG.lines() {
+        let Some(family) = line.split('\t').nth(4) else {
+            return false;
+        };
+        if !keys
+            .iter()
+            .any(|key| module_name(key).is_some_and(|name| provides_module(family, name)))
+        {
+            continue;
+        }
+        slots = slots.saturating_add(1);
+        #[cfg(target_os = "macos")]
+        if let Some(root) = runtime_root()
+            && let Some(size) = verified::artifact_size(&root, line)
+        {
+            bytes = bytes.saturating_add(size);
+        }
+    }
+    slots <= 128 && bytes <= super::MAX_PLUGIN_LIBRARIES_TOTAL
+}
+
+pub(super) fn registered_budget_fits(keys: &BTreeSet<String>) -> bool {
+    module_budget_fits(keys, CATALOG, true)
+}
+
 fn module_name(requirement: &str) -> Option<&str> {
     requirement
         .strip_prefix("module:")
         .filter(|name| !name.is_empty())
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn inferred_libraries(jars: &[PathBuf]) -> Result<Vec<String>> {
+    let groups = automatic::detect(jars)
+        .ok_or_else(|| anyhow::anyhow!("Could not inspect plugin library references"))?;
+    Ok(groups
+        .into_iter()
+        .map(|name| format!("module:{name}"))
+        .filter(|key| registered_platform_module(key))
+        .take(MAX_PLATFORM_MODULES)
+        .collect())
 }
 
 pub(super) fn registered_platform_module(requirement: &str) -> bool {
@@ -149,6 +250,31 @@ fn configure_jna(command: &mut std::process::Command, root: &Path) -> Result<()>
 
 pub(super) fn base(directory: &Path) -> Result<Vec<PathBuf>> {
     installed(directory, None, &[])
+}
+
+/// Original Swing helpers use this access in an IDE. Plugin code can already use the whole account.
+pub(super) const SWING_ACCESS: &str = "--add-opens=java.desktop/javax.swing=ALL-UNNAMED";
+
+/// Add the original platform classes that extend this exact bridge and the pinned libraries they use.
+/// The archive must precede the bridge. Its libraries only fill gaps.
+pub(super) fn add_platform(directory: &Path, classpath: &mut Vec<PathBuf>) {
+    let mut platform = platform(directory).into_iter();
+    if let Some(archive) = platform.next() {
+        classpath.insert(0, archive);
+        classpath.extend(platform);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn platform(directory: &Path) -> Vec<PathBuf> {
+    runtime_root().map_or_else(Vec::new, |root| {
+        verified::stage_platform(&root, directory, PLATFORM_DIGEST, CATALOG)
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn platform(_: &Path) -> Vec<PathBuf> {
+    Vec::new()
 }
 
 pub(super) fn fallbacks(directory: &Path, jars: &[PathBuf]) -> Result<Vec<PathBuf>> {
@@ -353,6 +479,85 @@ mod verified {
     }
 
     const LIBRARY_LIMIT: u64 = 8 * 1024 * 1024;
+    const PLATFORM_LIMIT: u64 = 48 * 1024 * 1024;
+    const PLATFORM_FILE: &str = "potpourri-platform.jar";
+
+    /// The library is optional. A stale copy must not prevent the bridge from starting.
+    #[cfg(target_os = "macos")]
+    pub(super) fn artifact_size(root: &Path, line: &str) -> Option<u64> {
+        let entry = catalog(line).ok()?.pop()?;
+        let meta = fs::symlink_metadata(root.join(entry.file)).ok()?;
+        meta.is_file().then_some(meta.len())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn parent_group() -> Option<&'static BTreeSet<usize>> {
+        // Cache only successful verification. The expected digest is embedded
+        // in this build. No path or unverified file content enters the cache.
+        static VERIFIED: std::sync::OnceLock<BTreeSet<usize>> = std::sync::OnceLock::new();
+        if let Some(indices) = VERIFIED.get() {
+            return Some(indices);
+        }
+        let root = checked_runtime_root().ok()??;
+        let temp = tempfile::tempdir().ok()?;
+        let staged = stage_platform(&root, temp.path(), PLATFORM_DIGEST, CATALOG);
+        if staged.is_empty() {
+            return None;
+        }
+        let indices = catalog(CATALOG)
+            .ok()?
+            .iter()
+            .enumerate()
+            .filter_map(|(i, lib)| staged.contains(&temp.path().join(&lib.file)).then_some(i))
+            .collect();
+        Some(VERIFIED.get_or_init(|| indices))
+    }
+
+    pub(super) fn stage_platform(
+        root: &Path,
+        directory: &Path,
+        digest: &str,
+        data: &str,
+    ) -> Vec<PathBuf> {
+        let source = root.join(PLATFORM_FILE);
+        if digest.is_empty() || !regular_file(&source) {
+            return Vec::new();
+        }
+        stage_complete_platform(&source, root, directory, digest, data).unwrap_or_else(|error| {
+            eprintln!("Ignoring the platform library: {error:#}");
+            Vec::new()
+        })
+    }
+
+    fn stage_complete_platform(
+        source: &Path,
+        root: &Path,
+        directory: &Path,
+        digest: &str,
+        data: &str,
+    ) -> Result<Vec<PathBuf>> {
+        let copy = directory.join(PLATFORM_FILE);
+        stage_bounded_library(source, &copy, digest, PLATFORM_LIMIT, PLATFORM_LIMIT)?;
+        // The verified archive names the libraries that its classes were linked against.
+        let mut names = String::new();
+        zip::ZipArchive::new(fs::File::open(&copy)?)?
+            .by_name("META-INF/potpourri/libraries")?
+            .take(4096)
+            .read_to_string(&mut names)?;
+        let libraries = catalog(data)?;
+        let mut staged = vec![copy];
+        for name in names.lines() {
+            let library = libraries
+                .iter()
+                .find(|library| library.file == name)
+                .with_context(|| format!("Unpinned platform dependency {name}"))?;
+            let target = directory.join(name);
+            stage_library(&root.join(name), &target, library.digest)
+                .with_context(|| format!("Missing platform dependency {name}"))?;
+            staged.push(target);
+        }
+        Ok(staged)
+    }
 
     fn cached_library(root: &Path, library: &Library<'_>) -> Result<bool> {
         use sha2::{Digest, Sha256};
@@ -411,7 +616,7 @@ mod verified {
             return Ok(Vec::new());
         }
         ensure!(
-            requirements.len() <= MAX_PLATFORM_MODULES,
+            module_budget_fits(requirements, data, true),
             "Too many requested platform modules"
         );
         let libraries = catalog(data)?;
@@ -454,6 +659,7 @@ mod verified {
                 &root.join(&library.file),
                 &staged.path().join(&library.file),
                 library.digest,
+                LIBRARY_LIMIT,
                 remaining,
             )
             .with_context(|| format!("Invalid requested platform runtime: {}", library.file))?;
@@ -657,25 +863,30 @@ mod verified {
     }
 
     fn stage_library(source: &Path, destination: &Path, expected: &str) -> Result<u64> {
-        stage_bounded_library(source, destination, expected, u64::MAX)
+        stage_bounded_library(source, destination, expected, LIBRARY_LIMIT, u64::MAX)
     }
 
     fn stage_bounded_library(
         source: &Path,
         destination: &Path,
         expected: &str,
+        maximum: u64,
         budget: u64,
     ) -> Result<u64> {
         use sha2::{Digest, Sha256};
         let input = open_regular_library(source)?.context("Missing runtime library")?;
         let meta = input.metadata()?;
         ensure!(meta.is_file(), "Expected a regular runtime library");
-        ensure!(meta.len() <= LIBRARY_LIMIT, "Runtime library exceeds 8 MiB");
+        ensure!(
+            meta.len() <= maximum,
+            "Runtime library exceeds {} MiB",
+            maximum / 1024 / 1024
+        );
         ensure!(
             meta.len() <= budget,
             "Platform modules exceed the plugin library budget"
         );
-        let limit = LIBRARY_LIMIT.min(budget);
+        let limit = maximum.min(budget);
         let mut input = input.take(limit + 1);
         let mut staged = tempfile::NamedTempFile::new_in(
             destination.parent().context("Missing runtime directory")?,
@@ -706,6 +917,47 @@ mod verified {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn platform_library_requires_the_pinned_digest() -> Result<()> {
+            use sha2::{Digest, Sha256};
+            let root = tempfile::tempdir()?;
+            // The archive may be larger than any other library.
+            let mut payload = vec![7u8; LIBRARY_LIMIT as usize + 1];
+            let mut archive = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            archive.start_file(
+                "META-INF/potpourri/libraries",
+                zip::write::FileOptions::default(),
+            )?;
+            archive.write_all(b"fixture-1.jar\n")?;
+            payload.extend(archive.finish()?.into_inner());
+            let pin = format!("{:x}", Sha256::digest(&payload));
+            let data = format!(
+                "test\tfixture\t1\t{:x}\ton-demand:test.library",
+                Sha256::digest(b"library")
+            );
+            let stage = |digest: &str| {
+                let directory = tempfile::tempdir().unwrap();
+                stage_platform(root.path(), directory.path(), digest, &data)
+                    .into_iter()
+                    .map(|copy| fs::read(copy).unwrap())
+                    .collect::<Vec<_>>()
+            };
+            assert!(stage(&pin).is_empty(), "A missing library is not an error");
+            fs::write(root.path().join(PLATFORM_FILE), &payload)?;
+            assert!(stage("").is_empty(), "An unpinned bridge cannot load it");
+            assert!(stage(&pin).is_empty(), "Its dependency is missing");
+            fs::write(root.path().join("fixture-1.jar"), b"other")?;
+            assert!(
+                stage(&pin).is_empty(),
+                "Its dependency is not the pinned one"
+            );
+            fs::write(root.path().join("fixture-1.jar"), b"library")?;
+            assert_eq!(stage(&pin), [payload.clone(), b"library".to_vec()]);
+            fs::write(root.path().join(PLATFORM_FILE), b"stale")?;
+            assert!(stage(&pin).is_empty());
+            Ok(())
+        }
+
         #[test]
         fn automatic_library_routes_respect_ownership_slots_and_integrity() -> Result<()> {
             use sha2::{Digest, Sha256};

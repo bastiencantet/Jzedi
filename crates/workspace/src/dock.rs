@@ -1418,13 +1418,44 @@ impl PanelButtons {
         }
     }
 
+    fn panel_icon(name: &str, icon: IconName, islands: bool, compact: bool) -> IconName {
+        match name {
+            "Project Panel" => IconName::IslandsProject,
+            "GitPanel" => IconName::IslandsVcs,
+            "PluginToolWindow" if compact => IconName::IslandsRunServices,
+            "PluginToolWindow" if islands => IconName::IslandsServices,
+            "TerminalPanel" if islands => IconName::IslandsTerminal,
+            "Outline Panel" => IconName::IslandsStructure,
+            "DebugPanel" => IconName::IslandsDebug,
+            "AgentPanel" if compact => IconName::Chat,
+            "AgentPanel" => IconName::IslandsAssistant,
+            _ => icon,
+        }
+    }
+
+    fn panel_label(name: &str, fallback: &'static str, compact: bool) -> &'static str {
+        if !compact {
+            return fallback;
+        }
+        match name {
+            "Project Panel" => "Project",
+            "Outline Panel" => "Structure",
+            "GitPanel" => "Version Control",
+            "TerminalPanel" => "Terminal",
+            "DebugPanel" => "Debug",
+            _ => fallback,
+        }
+    }
+
     fn tool_windows_menu(workspace: WeakEntity<Workspace>, cx: &App) -> PopoverMenu<ContextMenu> {
+        let compact = toolbar::compact_islands(cx);
+        let label = if compact { "More" } else { "Tool Windows" };
         PopoverMenu::new("tool-windows-menu")
             .trigger_with_tooltip(
                 toolbar::rail_button("tool-windows-menu-button", IconName::Ellipsis, cx)
-                    .aria_label("Tool Windows")
+                    .aria_label(label)
                     .tab_index(0_isize),
-                Tooltip::text("Tool Windows"),
+                Tooltip::text(label),
             )
             .anchor(Anchor::TopLeft)
             .attach(Anchor::TopRight)
@@ -1455,17 +1486,23 @@ impl PanelButtons {
                                 .icon_tooltip(window, cx)
                                 .unwrap_or_else(|| panel.persistent_name());
                             let workspace = workspace.clone();
-                            menu = menu.entry(
-                                label,
-                                Some(panel.toggle_action(window, cx)),
-                                move |window, cx| {
+                            let name = panel.persistent_name();
+                            let label = Self::panel_label(name, label, compact);
+                            let mut item = ui::ContextMenuEntry::new(label)
+                                .action(panel.toggle_action(window, cx))
+                                .handler(move |window, cx| {
                                     workspace
                                         .update(cx, |workspace, cx| {
                                             Self::show_tool_window(workspace, panel_id, window, cx);
                                         })
                                         .log_err();
-                                },
-                            );
+                                });
+                            if compact && let Some(icon) = panel.icon(window, cx) {
+                                item = item
+                                    .icon(Self::panel_icon(name, icon, true, true))
+                                    .icon_size(IconSize::Custom(toolbar::icon_size()));
+                            }
+                            menu = menu.item(item);
                         }
                     }
 
@@ -1524,10 +1561,25 @@ impl Render for PanelButtons {
 
         let dock_entity = self.dock.clone();
         let workspace = dock.workspace.clone();
-        let mut buttons: Vec<_> = dock
-            .panel_entries
-            .iter()
-            .enumerate()
+        let compact = toolbar::compact_islands(cx);
+        let mut entries: Vec<_> = dock.panel_entries.iter().enumerate().collect();
+        if compact {
+            // Keep the original indices for activation and persisted dock state.
+            entries.sort_by_key(|(_, entry)| {
+                match (dock_position, entry.panel.persistent_name()) {
+                    (DockPosition::Left, "Project Panel")
+                    | (DockPosition::Bottom, "PluginToolWindow") => 0,
+                    (DockPosition::Left, "Outline Panel")
+                    | (DockPosition::Bottom, "TerminalPanel") => 1,
+                    // The right dock is rendered in reverse order.
+                    (DockPosition::Right, "Notifications") => 4,
+                    (DockPosition::Right, "AgentPanel") => 3,
+                    _ => 2,
+                }
+            });
+        }
+        let mut buttons: Vec<_> = entries
+            .into_iter()
             .filter_map(|(i, entry)| {
                 let icon = entry.panel.icon(window, cx)?;
                 let icon_tooltip = entry
@@ -1538,16 +1590,8 @@ impl Render for PanelButtons {
                     })
                     .log_err()?;
                 let name = entry.panel.persistent_name();
-                let icon = match name {
-                    "Project Panel" => IconName::IslandsProject,
-                    "GitPanel" => IconName::IslandsVcs,
-                    "PluginToolWindow" if islands => IconName::IslandsServices,
-                    "TerminalPanel" if islands => IconName::IslandsTerminal,
-                    "Outline Panel" => IconName::IslandsStructure,
-                    "DebugPanel" => IconName::IslandsDebug,
-                    "AgentPanel" => IconName::IslandsAssistant,
-                    _ => icon,
-                };
+                let icon = Self::panel_icon(name, icon, islands, compact);
+                let icon_tooltip = Self::panel_label(name, icon_tooltip, compact);
                 let panel = entry.panel.clone();
                 let supports_flexible = panel.supports_flexible_size(cx);
                 let currently_flexible = panel.has_flexible_size(window, cx);
@@ -1560,8 +1604,11 @@ impl Render for PanelButtons {
                 let (action, tooltip) = if is_active_button {
                     let action = dock.toggle_action();
 
-                    let tooltip: SharedString =
-                        format!("Close {} Dock", dock.position.label()).into();
+                    let tooltip: SharedString = if compact {
+                        format!("Hide {icon_tooltip}").into()
+                    } else {
+                        format!("Close {} Dock", dock.position.label()).into()
+                    };
 
                     (action, tooltip)
                 } else {
@@ -1573,7 +1620,8 @@ impl Render for PanelButtons {
                 let focus_handle = dock.focus_handle(cx);
                 let icon_label = entry.panel.icon_label(window, cx);
 
-                Some(
+                Some((
+                    name,
                     right_click_menu(name)
                         .menu(move |window, cx| {
                             const POSITIONS: [DockPosition; 3] = [
@@ -1670,12 +1718,15 @@ impl Render for PanelButtons {
                             // tooltip when panel state changes (e.g., via keyboard shortcut)
                             let button =
                                 toolbar::rail_button((name, is_active_button as u64), icon, cx)
-                                    .icon_color(Color::Muted)
+                                    .when(!compact, |button| button.icon_color(Color::Muted))
                                     .when(panel_has_focus, |button| {
                                         button
+                                            .selected_icon_color(
+                                                compact.then_some(Color::Custom(gpui::white())),
+                                            )
                                             .selected_style(ButtonStyle::Tinted(TintColor::Accent))
                                     })
-                                    .when(!panel_has_focus, |button| {
+                                    .when(!panel_has_focus && !compact, |button| {
                                         // An open dock keeps its neutral glyph until it has focus.
                                         let color =
                                             if islands { Color::Muted } else { Color::Accent };
@@ -1705,7 +1756,7 @@ impl Render for PanelButtons {
                                 |this, count| this.child(CountBadge::new(count)),
                             )
                         }),
-                )
+                ))
             })
             .collect();
 
@@ -1714,15 +1765,25 @@ impl Render for PanelButtons {
         }
 
         let has_slots = dock_position == DockPosition::Left || !buttons.is_empty();
-        let trailing_inset = tokens::scaled(3.);
+        let (width, row_height) = if compact {
+            (tokens::scaled(35.), tokens::scaled(32.))
+        } else {
+            (tokens::TOOL_WINDOW_RAIL_WIDTH, tokens::TOOL_WINDOW_RAIL_ROW)
+        };
+        let trailing_inset = tokens::scaled(if compact { 1. } else { 3. });
         let slot = |button: AnyElement| {
             h_flex()
                 .w_full()
-                .h(tokens::TOOL_WINDOW_RAIL_ROW)
+                .h(row_height)
                 .flex_none()
                 .justify_center()
                 .map(|slot| {
-                    if dock_position == DockPosition::Right {
+                    let inset_on_right = if compact {
+                        dock_position != DockPosition::Right
+                    } else {
+                        dock_position == DockPosition::Right
+                    };
+                    if inset_on_right {
                         slot.pr(trailing_inset)
                     } else {
                         slot.pl(trailing_inset)
@@ -1732,13 +1793,34 @@ impl Render for PanelButtons {
         };
 
         v_flex()
-            .when(has_slots, |rail| {
-                rail.w(tokens::TOOL_WINDOW_RAIL_WIDTH).flex_none()
-            })
+            .when(has_slots, |rail| rail.w(width).flex_none())
             .children(
                 buttons
                     .into_iter()
-                    .map(|button| slot(button.into_any_element())),
+                    .enumerate()
+                    .map(|(index, (name, button))| {
+                        let separator = compact
+                            && dock_position == DockPosition::Left
+                            && index > 0
+                            && name == "Outline Panel";
+                        v_flex()
+                            .w_full()
+                            .flex_none()
+                            .when(separator, |column| {
+                                column.child(
+                                    h_flex()
+                                        .h(tokens::scaled(11.))
+                                        .pl(tokens::scaled(5.))
+                                        .child(
+                                            div()
+                                                .w(tokens::scaled(24.))
+                                                .h(px(1.))
+                                                .bg(cx.theme().colors().border_variant),
+                                        ),
+                                )
+                            })
+                            .child(slot(button.into_any_element()))
+                    }),
             )
             .when(dock_position == DockPosition::Left, |rail| {
                 rail.child(slot(

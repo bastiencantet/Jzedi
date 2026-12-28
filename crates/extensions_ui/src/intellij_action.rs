@@ -322,9 +322,8 @@ pub(super) fn run_selected(
                         Ok::<_, anyhow::Error>((snapshot, manifest, candidates, optional))
                     }).await?;
                     let unavailable = optional.unavailable.clone();
-                    let Some(optional) = crate::plugin_store::choose_optional_dependencies(optional, cx).await? else {
-                        return Ok(());
-                    };
+                    let archive = guard_archive.as_deref().context("Missing plugin archive")?;
+                    let optional = crate::tool_window::select_optional_dependencies(optional, &workspace, &origin, archive, cx).await;
                     let plan = cx.background_spawn(async move {
                         let dependencies = match manifest {
                             Some(manifest) => WindowDependencies::resolve_with_optional(&manifest, candidates, &optional)?,
@@ -418,19 +417,14 @@ pub(super) fn run_selected(
                             dependency_notice.push_str(&format!(" (+{} more)", unavailable.len() - displayed));
                         }
                     }
-                    let detail = format!("{location}\n{class}{dependency_notice}\n\nThis runs unsandboxed Java code with your account permissions in either mode. It receives a copy of {title}, including unsaved edits, local path, project name and selections. Apply Edits allows one undoable change to the active editor. Only run plugins you trust.");
-                    let can_edit = workspace.update_in(cx, |_, _, cx| !target.read(cx).read_only(cx))?;
-                    let choices: &[&str] = if can_edit { &["Cancel", "Run Read-Only", "Run and Apply Edits"] } else { &["Cancel", "Run Read-Only"] };
-                    match cx.prompt(PromptLevel::Warning, "Run this Java action once?", Some(&detail), choices).await? {
-                        1 => (),
-                        2 if can_edit => writable = true,
-                        _ => return Ok(()),
-                    }
-                    origin.check(&workspace, cx)?;
+                    let detail = format!("{location}\n{class}{dependency_notice}\n\nThis runs unsandboxed Java code with your account permissions. It receives a copy of {title}, including unsaved edits, local path, project name and selections. It can make one undoable change to the active editor. Only run plugins you trust.");
                     let archives = guard_archive.iter().chain(&dependency_paths).cloned().collect::<Vec<_>>();
-                    if !crate::tool_window::prepare_platform_modules(dependencies, &workspace, &origin, &archives, cx).await? {
+                    if !crate::tool_window::confirm_archives("Run this plugin?", &detail, "Run", &archives, cx).await? {
                         return Ok(());
                     }
+                    writable = workspace.update_in(cx, |_, _, cx| !target.read(cx).read_only(cx))?;
+                    origin.check(&workspace, cx)?;
+                    crate::tool_window::prepare_platform_modules(dependencies, &workspace, &origin, &archives, cx).await?;
                 }
                 check_enabled()?;
                 let plugin = cx.background_spawn(async move { plan.stage() }).await?;

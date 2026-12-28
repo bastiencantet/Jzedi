@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Replay the Modules panel in a trusted modules-qa build without using the user's profile."""
+import argparse
+from collections import Counter
+from itertools import takewhile
+import json
+from pathlib import Path
+import runpy
+import tempfile
+import time
+
+import AppKit
+import Quartz
+from PIL import Image
+
+helpers = runpy.run_path(str(Path(__file__).with_name("capture-jzedi-islands")))
+
+
+def check_rails(path, bounds):
+    with Image.open(path) as image:
+        scale = image.width / bounds["Width"]
+        if not 0.5 <= scale <= 4 or abs(image.height - bounds["Height"] * scale) > 1:
+            raise RuntimeError("Unexpected capture dimensions")
+        rows = range(image.height // 4, image.height * 3 // 4, max(1, image.height // 100))
+        pixels = image.load()
+        background = Counter(pixels[1, y] for y in rows).most_common(1)[0][0]
+        widths = []
+        for edge in (range(image.width), reversed(range(image.width))):
+            columns = list(edge)[:round(100 * scale)]
+            spans = Counter(sum(1 for _ in takewhile(lambda x: pixels[x, y] == background, columns))
+                            for y in rows)
+            width, support = spans.most_common(1)[0]
+            if support < len(rows) // 2 or abs(width - 35 * scale) > 1:
+                raise RuntimeError(f"Expected a 35 pt Islands rail, observed {spans.most_common(3)}")
+            widths.append(width / scale)
+        return widths
+
+
+def run(binary, output):
+    with tempfile.TemporaryDirectory(dir="/private/tmp", prefix="jzedi-modules-") as tmp:
+        root = Path(tmp)
+        profile = root / "profile"
+        checkout = root / "checkout"
+        web = checkout / "apps/site"
+        web.mkdir(parents=True)
+        (web / "package.json").write_text("{}")
+        (checkout / "Cargo.toml").write_text("[workspace]\n")
+        source = web / "cart.ts"
+        source.write_text("export const total = (prices: number[]) => prices.reduce((a, b) => a + b, 0);\n")
+        env = helpers["profile_environment"](profile, "editor-dark")
+        env["JZEDI_MODULES_FIXTURE"] = tmp
+        command = ["/usr/bin/sandbox-exec", "-p",
+                   '(version 1)(allow default)(deny network-outbound (remote ip "*:*"))',
+                   binary, "--user-data-dir", profile, checkout, source]
+        cases = [
+            ("inspect", None, "web", "dark"),
+            ("disable", False, "web", None),
+            ("inspect", False, "core", None),
+            ("reset", None, "web", None),
+            ("inspect", None, "web", "light"),
+            ("open", None, "web", None),
+        ]
+        scope = None
+        for index, (step, preference, selected, theme) in enumerate(cases):
+            key = f"{index}-{step}"
+            env["JZEDI_MODULES_STEP"] = step
+            env["RUST_BACKTRACE"] = "1"
+            if theme == "light":
+                settings = profile / "config/settings.json"
+                data = json.loads(settings.read_text())
+                data["theme"] = "Islands Light"
+                settings.write_text(json.dumps(data))
+            log = key + ".log"
+            with helpers["run_preview"](output, command, env, log) as process:
+                receipt = profile / "modules.ready"
+                deadline = time.monotonic() + 75
+                activated = False
+                while process.poll() is None and time.monotonic() < deadline:
+                    if not activated:
+                        app = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(process.pid)
+                        if app and app.isFinishedLaunching():
+                            activated = app.activateWithOptions_(AppKit.NSApplicationActivateIgnoringOtherApps)
+                    if receipt.is_file() and receipt.read_bytes().endswith(b"\n"):
+                        break
+                    time.sleep(0.1)
+                else:
+                    app_log = profile / "logs/Jzedi.log"
+                    if app_log.is_file():
+                        (output / (key + ".app.log")).write_bytes(app_log.read_bytes())
+                    raise RuntimeError(f"No module receipt for {key}. See {output / log}")
+                result = json.loads(receipt.read_text())
+                if (result["pid"] != process.pid or result["marker"] != "apps/site/package.json"
+                        or result["selected"] != selected or result["preference"] is not preference
+                        or result["enabled"] != (preference is not False)
+                        or not result["scope"] or scope not in (None, result["scope"])
+                        or not result["commands"]):
+                    raise RuntimeError(f"Incorrect panel state for {key}: {result}")
+                scope = result["scope"]
+                if theme:
+                    image = output / f"modules-{theme}.png"
+                    _, bounds = helpers["capture"](Quartz, process, profile, "editor-" + theme, image)
+                    print(theme, "rails (pt)", check_rails(image, bounds), flush=True)
+                time.sleep(0.5)
+            receipt.rename(output / (key + ".json"))
+            print(key, result, flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("output", type=Path)
+    args = parser.parse_args()
+    args.output.mkdir(parents=True, exist_ok=False)
+    if not Quartz.CGPreflightScreenCaptureAccess():
+        parser.error("Screen capture access is unavailable")
+    run(args.binary.resolve(strict=True), args.output.resolve())

@@ -254,6 +254,30 @@ public final class ServicesWindow implements ToolWindowFactory {
         void invalidate() { current = false; }
     }
 
+    /** Runs the remover of the selected service after confirmation, as the platform delete provider does. */
+    private final class Remover implements com.intellij.ide.DeleteProvider {
+        private final ServiceViewDescriptor descriptor;
+        private final SelectionLifetime lifetime;
+
+        Remover(ServiceViewDescriptor descriptor, SelectionLifetime lifetime) {
+            this.descriptor = descriptor;
+            this.lifetime = lifetime;
+        }
+
+        @Override public boolean canDeleteElement(DataContext context) {
+            return lifetime.isCurrent() && descriptor.getRemover() != null;
+        }
+
+        @Override public void deleteElement(DataContext context) {
+            var remover = lifetime.isCurrent() ? descriptor.getRemover() : null;
+            if (remover == null) return;
+            int answer = com.intellij.openapi.ui.Messages.showYesNoDialog(project,
+                    "Delete " + label(descriptor) + "?", "Delete", "Delete", "Cancel", null);
+            // The selection can change while the confirmation is open.
+            if (answer == com.intellij.openapi.ui.Messages.YES && lifetime.isCurrent()) remover.run();
+        }
+    }
+
     private final class SelectionPanel extends ServicesPanel implements DataProvider {
         private final SelectionLifetime lifetime = new SelectionLifetime();
         private final Object value;
@@ -280,6 +304,12 @@ public final class ServicesWindow implements ToolWindowFactory {
                 sink.set(com.intellij.openapi.application.ServiceActionExecution.CONFIRMATION_SELECTION,
                          lifetime::isCurrent);
             }
+            sink.lazy(CommonDataKeys.NAVIGATABLE_ARRAY, () -> {
+                var navigatable = lifetime.isCurrent() ? descriptor.getNavigatable() : null;
+                return navigatable == null ? null : new com.intellij.pom.Navigatable[]{navigatable};
+            });
+            if (descriptor.getRemover() != null)
+                sink.set(PlatformDataKeys.DELETE_ELEMENT_PROVIDER, new Remover(descriptor, lifetime));
         }
     }
 
@@ -324,7 +354,18 @@ public final class ServicesWindow implements ToolWindowFactory {
     }
 
     private static String label(ServiceViewDescriptor descriptor) {
-        var presentation = descriptor.getPresentation();
+        return label(descriptor.getPresentation());
+    }
+
+    // The tree can request a presentation that depends on the state of its row.
+    private String label(ServiceViewDescriptor descriptor, Branch branch, boolean leaf) {
+        boolean open = expanded.contains(branch) || restoring.contains(branch);
+        return label(descriptor.getCustomPresentation(OPTIONS, new ServiceViewItemState(false, open, leaf, false)));
+    }
+
+    private static final ServiceViewOptions OPTIONS = () -> true;
+
+    private static String label(com.intellij.navigation.ItemPresentation presentation) {
         if (presentation instanceof com.intellij.ide.projectView.PresentationData data)
             return data.getDisplayText();
         return presentation.getPresentableText();
@@ -484,7 +525,7 @@ public final class ServicesWindow implements ToolWindowFactory {
 
     boolean modelUpdatePending() { return !detached && changed.get(); }
 
-    private void requestRefresh() {
+    void requestRefresh() {
         if (!detached) changed.set(true);
     }
 
@@ -607,6 +648,7 @@ public final class ServicesWindow implements ToolWindowFactory {
         for (var provider : providers) {
             try {
                 var descriptor = provider.getViewDescriptor(project);
+                if (!descriptor.isVisible()) continue;
                 var title = label(descriptor);
                 addBranch(tree, title, provider, descriptor, 0, null, siblings);
             } catch (Exception | LinkageError error) {
@@ -706,7 +748,7 @@ public final class ServicesWindow implements ToolWindowFactory {
                            Branch parent, java.util.Map<Branch, Integer> siblings) {
         var branch = branchKey(label, provider, descriptor, parent, siblings);
         if (parent == null) contributorContexts.put(branch, descriptor);
-        var toggle = mark(new JButton(label), Role.BRANCH, depth);
+        var toggle = mark(new JButton(label(descriptor, branch, false)), Role.BRANCH, depth);
         identify(toggle, branch, new Target(provider));
         var childPanel = new JPanel();
         childPanel.setVisible(false);
@@ -761,22 +803,23 @@ public final class ServicesWindow implements ToolWindowFactory {
         try {
             if (depth > 12) { panel.add(error("Maximum service depth reached", depth)); return; }
             var entries = provider.getServices(project);
-            if (entries.isEmpty()) panel.add(mark(new JLabel("No services"), Role.EMPTY, depth));
             var siblings = new java.util.HashMap<Branch, Integer>();
             for (T entry : entries) {
                 if (--remaining < 0) { panel.add(error("Service list truncated", depth)); break; }
                 var descriptor = provider.getServiceDescriptor(project, entry);
+                if (!descriptor.isVisible()) continue;
                 String label = label(descriptor);
                 if (entry instanceof ServiceViewContributor<?> nested) addBranch(panel, label, nested, descriptor, depth, parent, siblings);
                 else {
-                    var button = new JButton(label);
-                    identify(button, branchKey(label, provider, descriptor, parent, siblings),
-                        new Target(entry));
+                    var branch = branchKey(label, provider, descriptor, parent, siblings);
+                    var button = new JButton(label(descriptor, branch, true));
+                    identify(button, branch, new Target(entry));
                     button.addActionListener(event -> select(button, descriptor));
                     bind(button, descriptor);
                     panel.add(mark(button, Role.ITEM, depth));
                 }
             }
+            if (panel.getComponentCount() == 0) panel.add(mark(new JLabel("No services"), Role.EMPTY, depth));
         } catch (Exception | LinkageError error) {
             panel.add(error(diagnostic(provider.getClass().getName(), error), depth));
         }
@@ -855,7 +898,7 @@ public final class ServicesWindow implements ToolWindowFactory {
                 details.add(error(diagnostic("Service toolbar", failure), 0));
                 panel = null;
             }
-            JComponent view = descriptor.getContentComponent();
+            JComponent view = descriptor.isContentPartVisible() ? descriptor.getContentComponent() : null;
             if (!selectionIsCurrent(revision)) return null;
             if (view != null) (panel == null ? details : panel).add(view);
             selectionProjected = true;

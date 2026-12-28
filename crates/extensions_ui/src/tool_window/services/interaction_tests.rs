@@ -601,7 +601,7 @@ fn services_document_pin_follows_only_until_manual_scroll_or_retirement(cx: &mut
     let wheel = cx.debug_bounds("pin-viewport").unwrap().center();
     cx.simulate_event(gpui::ScrollWheelEvent {
         position: wheel,
-        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(65.))),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(65.))),
         modifiers: Modifiers::none(),
         touch_phase: gpui::TouchPhase::Moved,
     });
@@ -726,7 +726,7 @@ fn services_namesake_activation_does_not_cross_a_painted_frame(cx: &mut TestAppC
                             .h(px(26.))
                             .debug_selector(|| format!("activation-row-{index}"))
                             .child(Label::new(row.label.clone()))
-                            .on_click(cx.listener(move |this, event: &ClickEvent, _, _| {
+                            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, _| {
                                 if this.live.get() == frame
                                     && let Some(activate) = service_row_click(
                                         &mut this.armed,

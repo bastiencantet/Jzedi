@@ -890,6 +890,7 @@ impl Plugin {
         fs::write(root.join("host.jar"), HOST)?;
         let mut paths = vec![root.join("host.jar")];
         paths.extend(runtime::base(root)?);
+        runtime::add_platform(root, &mut paths);
         let mut libraries = self.jars;
         libraries.extend(runtime::fallbacks(root, &libraries)?);
         let mut input = fs::File::create_new(root.join("snapshot"))?;
@@ -909,7 +910,7 @@ impl Plugin {
         runtime::configure_worker(&mut command, root)?;
         command
             .current_dir(root)
-            .args(["-Djava.awt.headless=true", "-cp"])
+            .args([runtime::SWING_ACCESS, "-Djava.awt.headless=true", "-cp"])
             .arg(classpath)
             .arg("potpourri.Bridge")
             .arg(class)

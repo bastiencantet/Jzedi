@@ -469,7 +469,8 @@ fn receive(reader: &mut impl Read) -> Result<ReceivedWindow> {
             });
         }
         ensure!(
-            editor_tab_ids.is_none() && (!menu_icons_read || kind[0] == EDITOR_TAB_IDENTITIES_RECORD),
+            editor_tab_ids.is_none()
+                && (!menu_icons_read || kind[0] == EDITOR_TAB_IDENTITIES_RECORD),
             "Unexpected record after final frame metadata"
         );
         let mut size = [0; 4];
@@ -511,7 +512,9 @@ fn receive(reader: &mut impl Read) -> Result<ReceivedWindow> {
         }
         if kind[0] == EDITOR_TAB_IDENTITIES_RECORD {
             ensure!(
-                settings_choice.is_none() && size > 0 && size % EDITOR_TAB_IDENTITY_BYTES == 0
+                settings_choice.is_none()
+                    && size > 0
+                    && size % EDITOR_TAB_IDENTITY_BYTES == 0
                     && size / EDITOR_TAB_IDENTITY_BYTES <= wire_controls.len(),
                 "Invalid editor tab identity metadata"
             );
@@ -523,13 +526,22 @@ fn receive(reader: &mut impl Read) -> Result<ReceivedWindow> {
             let mut seen = std::collections::HashSet::new();
             for entry in bytes.chunks_exact(EDITOR_TAB_IDENTITY_BYTES) {
                 let wire = usize::from(u16::from_be_bytes(entry[..2].try_into()?));
-                let tab = wire_controls.get(wire).copied().flatten()
+                let tab = wire_controls
+                    .get(wire)
+                    .copied()
+                    .flatten()
                     .context("Invalid editor tab reference")?;
-                ensure!(matches!(items.get(tab), Some(Control::Tab(_))), "Invalid editor tab reference");
+                ensure!(
+                    matches!(items.get(tab), Some(Control::Tab(_))),
+                    "Invalid editor tab reference"
+                );
                 let id = std::num::NonZeroU64::new(u64::from_be_bytes(entry[2..].try_into()?))
                     .filter(|id| id.get() <= i64::MAX as u64)
                     .context("Invalid editor tab identity")?;
-                ensure!(seen.insert(id) && ids.insert(tab, id).is_none(), "Repeated editor tab identity");
+                ensure!(
+                    seen.insert(id) && ids.insert(tab, id).is_none(),
+                    "Repeated editor tab identity"
+                );
             }
             editor_tab_ids = Some(ids);
             wire_controls.push(None);
@@ -729,6 +741,12 @@ const IDLE: Duration = Duration::from_secs(60);
 static SHARED: OnceLock<WindowSender> = OnceLock::new();
 #[cfg(target_os = "macos")]
 static SHARED_SERVICES: OnceLock<WindowSender> = OnceLock::new();
+/// One process for every installed plugin, as in a JetBrains IDE.
+static INSTALLED: Mutex<Option<WindowSender>> = Mutex::new(None);
+/// Archives that were active when the common process stopped responding.
+/// They run alone until Jzedi restarts.
+static QUARANTINED: Mutex<std::collections::BTreeSet<PathBuf>> =
+    Mutex::new(std::collections::BTreeSet::new());
 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn uses_service_pool(spec: &WindowSpec) -> bool {
@@ -746,6 +764,58 @@ pub fn shared_idle_timeout(spec: &WindowSpec) -> Duration {
     }
 }
 
+/// Open the next installed plugin in a new process, for example after a runtime update.
+/// Windows that are already open keep theirs until they close.
+pub fn renew_installed_process() {
+    INSTALLED
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take();
+}
+
+fn quarantine(archive: &Path) {
+    QUARANTINED
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(archive.to_owned());
+}
+
+fn quarantined(archive: &Path) -> bool {
+    QUARANTINED
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .contains(archive)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkerProfile {
+    Restricted,
+    Commands,
+    /// Several plugins share the heap. The limits are ceilings, not reservations.
+    Installed,
+}
+
+impl WorkerProfile {
+    fn commands(self) -> bool {
+        self != Self::Restricted
+    }
+
+    fn limits(self) -> &'static [&'static str] {
+        match self {
+            Self::Installed => &["-Xmx256m"],
+            _ => &[],
+        }
+    }
+
+    // HotSpot has fixed class and code budgets. OpenJ9 sizes them on demand.
+    fn hotspot_limits(self) -> &'static [&'static str] {
+        match self {
+            Self::Installed => &["-XX:MaxMetaspaceSize=192m", "-XX:ReservedCodeCacheSize=48m"],
+            _ => &[],
+        }
+    }
+}
+
 enum Reply {
     Window(u32, ReceivedWindow),
     Opened(u32, ReceivedWindow, OpenDelivery),
@@ -757,6 +827,10 @@ enum Reply {
 }
 
 struct WindowResources {
+    /// Set for a plugin in the common process, so a failure can be attributed.
+    installed: Option<PathBuf>,
+    /// Service providers can leave background subscriptions alive after disposal.
+    services: bool,
     closing: Arc<AtomicBool>,
     _directory: tempfile::TempDir,
     _generation: Option<generation::Lease>,
@@ -924,6 +998,8 @@ struct Worker {
     projection_capable: Option<bool>,
     _directory: tempfile::TempDir,
     sessions: std::collections::HashMap<u64, WindowResources>,
+    /// A process that hosted Services is not kept warm.
+    hosted_services: bool,
 }
 
 fn java_startup_diagnostic(stderr: &[u8]) -> Option<&'static str> {
@@ -1052,11 +1128,12 @@ pub fn check_platform_module(requirement: &str) -> Result<bool> {
     super::runtime::check_platform_module(requirement)
 }
 
-fn window_command() -> Command {
+fn window_command(profile: WorkerProfile) -> Command {
     #[cfg(target_os = "macos")]
     if let Some(runtime) = java_home_for_window(17) {
         let mut command = Command::new(runtime.join("bin/java"));
-        let options = if runtime.ancestors().any(|path| path.ends_with("openj9-25")) {
+        let openj9 = runtime.ancestors().any(|path| path.ends_with("openj9-25"));
+        let options = if openj9 {
             &[
                 "-Xms4m",
                 "-Xmx48m",
@@ -1070,6 +1147,12 @@ fn window_command() -> Command {
         command
             .env("JAVA_HOME", runtime)
             .args(options)
+            .args(profile.limits())
+            .args(if openj9 {
+                &[]
+            } else {
+                profile.hotspot_limits()
+            })
             .env_remove("JAVA_TOOL_OPTIONS")
             .env_remove("_JAVA_OPTIONS")
             .env_remove("JDK_JAVA_OPTIONS")
@@ -1078,7 +1161,11 @@ fn window_command() -> Command {
         super::apply_host_metadata(&mut command);
         return command;
     }
-    worker_command()
+    let mut command = worker_command();
+    command
+        .args(profile.limits())
+        .args(profile.hotspot_limits());
+    command
 }
 fn read_frame(reader: &mut impl Read) -> Result<Vec<u8>> {
     let mut length = [0; 4];
@@ -1139,13 +1226,14 @@ impl WorkerIo {
 }
 
 impl Worker {
-    fn start(commands: bool) -> Result<Self> {
+    fn start(profile: WorkerProfile) -> Result<Self> {
         lifecycle_mark(Phase::PreparingWorker, 0, 0);
         let directory = tempfile::tempdir()?;
         std::fs::write(directory.path().join("host.jar"), HOST)?;
         let mut classpath = vec![directory.path().join("host.jar")];
         classpath.extend(super::runtime::base(directory.path())?);
-        let mut command = window_command();
+        super::runtime::add_platform(directory.path(), &mut classpath);
+        let mut command = window_command(profile);
         #[cfg(all(target_os = "macos", debug_assertions))]
         configure_qa_loopback(
             &mut command,
@@ -1165,7 +1253,8 @@ impl Worker {
         }
         command
             .current_dir(directory.path())
-            .arg(format!("-Dpotpourri.commands={commands}"))
+            .arg(format!("-Dpotpourri.commands={}", profile.commands()))
+            .arg(super::runtime::SWING_ACCESS)
             .args([
                 "-Djava.awt.headless=true",
                 "-Dpotpourri.window.typedToggles=true",
@@ -1204,6 +1293,7 @@ impl Worker {
             projection_capable: None,
             _directory: directory,
             sessions: Default::default(),
+            hosted_services: false,
         })
     }
     fn release_session(&mut self, id: u64, idle: Duration) -> bool {
@@ -1282,10 +1372,10 @@ impl Drop for Worker {
 }
 
 fn pool(idle: Duration) -> WindowSender {
-    worker_pool(idle, false)
+    worker_pool(idle, WorkerProfile::Restricted)
 }
 
-fn worker_pool(idle: Duration, commands_enabled: bool) -> WindowSender {
+fn worker_pool(idle: Duration, profile: WorkerProfile) -> WindowSender {
     let (sender, commands) = mpsc::channel::<WindowCommand>();
     let sender = Arc::new(sender);
     let (finished, stopped) = mpsc::channel();
@@ -1306,6 +1396,11 @@ fn worker_pool(idle: Duration, commands_enabled: bool) -> WindowSender {
     std::thread::spawn(move || {
         let mut worker: Option<Worker> = None;
         while !STOPPING.load(Ordering::Acquire) {
+            let idle = if worker.as_ref().is_some_and(|w| w.hosted_services) {
+                Duration::ZERO
+            } else {
+                idle
+            };
             let command = if worker.as_ref().is_some_and(|w| w.sessions.is_empty()) {
                 match commands.recv_timeout(idle) {
                     Ok(req) => req,
@@ -1331,7 +1426,7 @@ fn worker_pool(idle: Duration, commands_enabled: bool) -> WindowSender {
             let opening = matches!(request.event, -1 | -5 | OPEN_WINDOW_WITH_LAYOUT);
             let result = (|| -> Result<Reply> {
                 if opening && worker.is_none() {
-                    worker = Some(Worker::start(commands_enabled)?)
+                    worker = Some(Worker::start(profile)?)
                 }
                 let current = worker
                     .as_mut()
@@ -1359,6 +1454,14 @@ fn worker_pool(idle: Duration, commands_enabled: bool) -> WindowSender {
                     Ok(frame) => frame,
                     Err(error) => {
                         let error = current.explain_failure(error);
+                        let culprit = request
+                            .resources
+                            .as_ref()
+                            .or_else(|| current.sessions.get(&request.id))
+                            .and_then(|window| window.installed.as_deref());
+                        if let Some(archive) = culprit {
+                            quarantine(archive);
+                        }
                         worker = None;
                         return Err(error);
                     }
@@ -1422,12 +1525,18 @@ fn worker_pool(idle: Duration, commands_enabled: bool) -> WindowSender {
                         closing: resources.closing.clone(),
                         claimed: false,
                     };
+                    current.hosted_services |= resources.services;
                     current.sessions.insert(request.id, resources);
                     lifecycle_mark(Phase::OpenAcknowledged, pid, request.id);
                     return Ok(Reply::Opened(pid, window, delivery));
                 }
                 Ok(Reply::Window(pid, window))
             })();
+            let idle = if worker.as_ref().is_some_and(|w| w.hosted_services) {
+                Duration::ZERO
+            } else {
+                idle
+            };
             // A zero-duration recv_timeout can still return a queued open.
             // Reap the old process first, including on a failed initial open.
             if idle.is_zero() && worker.as_ref().is_some_and(|w| w.sessions.is_empty()) {
@@ -1504,6 +1613,286 @@ fn stage_window_archive(
     archive_layout::stage(input, destination, budget, 128)
 }
 
+type Requirements = std::collections::HashSet<String>;
+type ConditionalModules = std::collections::BTreeMap<String, Requirements>;
+
+fn conditional_modules(manifest: &Contributions) -> ConditionalModules {
+    manifest
+        .optional_module_requirements
+        .iter()
+        .filter(|(name, needs)| {
+            !needs.is_empty() && !manifest.provides.contains(&format!("module:{name}"))
+        })
+        .map(|(name, needs)| (format!("module:{name}"), needs.iter().cloned().collect()))
+        .collect()
+}
+
+struct ProviderEntry {
+    distribution_bytes: u64,
+    library_count: usize,
+    path: PathBuf,
+    provides: Requirements,
+    requires: Requirements,
+    conditional: ConditionalModules,
+    activated: Requirements,
+}
+
+// A legacy alias satisfies a dependency but must never authenticate a Marketplace update.
+fn provider_keys(manifest: &Contributions) -> Requirements {
+    manifest
+        .provides
+        .iter()
+        .map(|key| match key.strip_prefix("alias:") {
+            Some(alias) => format!("plugin:{alias}"),
+            None => key.clone(),
+        })
+        .collect()
+}
+
+type ProviderSummary = (Requirements, Requirements, ConditionalModules, usize, u64);
+
+fn provider_summary(path: &Path) -> Result<ProviderSummary> {
+    use sha2::{Digest, Sha256};
+    let mut file = File::open(path)?;
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file() && metadata.len() <= super::MAX_PLUGIN_ARCHIVE,
+        "Invalid dependency archive"
+    );
+    // The disk cache is only a search index. Selected archives are opened and
+    // inspected again from private snapshots before their capabilities are used.
+    let cache = if cfg!(target_os = "macos") && metadata.len() <= 32 * 1024 * 1024 {
+        let mut digest = Sha256::new();
+        digest.update(b"potpourri-providers-v3");
+        std::io::copy(&mut (&mut file).take(metadata.len()), &mut digest)?;
+        file.rewind()?;
+        std::env::var_os("HOME").map(|home| {
+            PathBuf::from(home)
+                .join("Library/Caches/Jzedi/PotPourri/providers")
+                .join(format!("{:x}.json", digest.finalize()))
+        })
+    } else {
+        None
+    };
+    const LIMIT: u64 = 256 * 1024;
+    if let Some(path) = &cache
+        && path
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.len() <= LIMIT)
+        && let Ok(reader) = File::open(path)
+        && let Ok(summary) = serde_json::from_reader::<_, ProviderSummary>(reader.take(LIMIT))
+    {
+        return Ok(summary);
+    }
+    let (manifest, _) = crate::contributions::inspect_file(file, &Requirements::new(), false)?;
+    let summary = (
+        provider_keys(&manifest),
+        manifest.requires.clone(),
+        conditional_modules(&manifest),
+        manifest.library_count,
+        manifest.distribution_bytes,
+    );
+    if let Some(path) = cache
+        && let Some(parent) = path.parent()
+        && let Ok(bytes) = serde_json::to_vec(&summary)
+        && bytes.len() <= LIMIT as usize
+        && std::fs::create_dir_all(parent).is_ok()
+        && let Ok(mut stage) = tempfile::NamedTempFile::new_in(parent)
+        && stage.write_all(&bytes).is_ok()
+    {
+        // A read-only or concurrently replaced index must not block launch.
+        drop(stage.persist(&path));
+    }
+    Ok(summary)
+}
+
+struct ProviderIndex {
+    entries: Vec<ProviderEntry>,
+    available: Requirements,
+}
+
+impl ProviderIndex {
+    fn select(
+        &mut self,
+        provided: &Requirements,
+        remaining: &Requirements,
+    ) -> Result<(std::collections::BTreeSet<usize>, Requirements)> {
+        for entry in &mut self.entries {
+            entry.activated.clear();
+        }
+        // Discover the whole requested subgraph before staging any archive. A later
+        // edge may request another conditional module from an already chosen provider.
+        let mut wanted = remaining
+            .iter()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut expanded = std::collections::HashSet::new();
+        let mut selected = std::collections::BTreeSet::new();
+        while let Some(key) = wanted.pop_first() {
+            if !expanded.insert(key.clone()) {
+                continue;
+            }
+            if provided.contains(&key) || super::runtime::registered_platform_module(&key) {
+                continue;
+            }
+            let mut matching = self.entries.iter().enumerate().filter(|(_, entry)| {
+                entry.provides.contains(&key)
+                    || (self.available.contains(&key)
+                        && entry.conditional.contains_key(&key)
+                        && entry.conditional.get(&key).is_some_and(|needs| {
+                            needs.iter().all(|need| {
+                                self.available.contains(need)
+                                    || super::runtime::platform_module_cached(need)
+                            })
+                        }))
+            });
+            let Some((index, _)) = matching.next() else {
+                continue;
+            };
+            ensure!(
+                matching.next().is_none(),
+                "Multiple installed plugins provide the same required module"
+            );
+            let entry = &mut self.entries[index];
+            if selected.insert(index) {
+                ensure!(selected.len() <= 12, "Too many plugin dependencies");
+                wanted.extend(entry.requires.iter().cloned());
+            }
+            if !entry.provides.contains(&key)
+                && let Some(needs) = entry.conditional.get(&key)
+            {
+                wanted.extend(needs.iter().cloned());
+                entry.activated.insert(key);
+            }
+        }
+        Ok((selected, expanded))
+    }
+
+    // Test the descriptor graph before copying archives. Explicit requests still go
+    // through the strict resolver and all final checks on immutable snapshots.
+    fn fits(&mut self, root: &Contributions, needed: &Requirements) -> Result<bool> {
+        let own = provider_keys(root);
+        let (selected, expanded) = self.select(&own, needed)?;
+        let mut libraries = root.library_count;
+        let mut staged = root.distribution_bytes;
+        let mut bytes = 0u64;
+        let mut graph = vec![(own.clone(), needed.clone())];
+        let mut seen = own;
+        for index in selected {
+            let item = &self.entries[index];
+            libraries = libraries.saturating_add(item.library_count);
+            staged = staged.saturating_add(item.distribution_bytes);
+            if libraries > 128 || staged > super::MAX_PLUGIN_LIBRARIES_TOTAL {
+                return Ok(false);
+            }
+            let size = item.path.metadata()?.len();
+            bytes = bytes.saturating_add(size);
+            if size > 32 * 1024 * 1024 || bytes > 64 * 1024 * 1024 {
+                return Ok(false);
+            }
+            let mut keys = item.provides.clone();
+            keys.extend(item.activated.iter().cloned());
+            if keys.intersection(&seen).any(|key| {
+                !key.starts_with("module:")
+                    || expanded.contains(key)
+                    || super::runtime::registered_platform_module(key)
+            }) {
+                return Ok(false);
+            }
+            seen.extend(keys.iter().cloned());
+            let mut requires = item.requires.clone();
+            for key in &item.activated {
+                if let Some(needs) = item.conditional.get(key) {
+                    requires.extend(needs.iter().cloned());
+                }
+            }
+            graph.push((keys, requires));
+        }
+        let mut modules = expanded
+            .iter()
+            .filter(|key| super::runtime::registered_platform_module(key))
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>();
+        #[cfg(target_os = "macos")]
+        for &(module, runtime) in super::runtime::PLATFORM_RUNTIME_EDGES {
+            if expanded.contains(module) && !seen.contains(module) && !seen.contains(runtime) {
+                modules.insert(runtime.to_owned());
+            }
+        }
+        if !super::runtime::registered_budget_fits(&modules)
+            || !super::runtime::fits_distribution(&modules, libraries, staged)
+        {
+            return Ok(false);
+        }
+        while !graph.is_empty() {
+            let leaf = graph.iter().enumerate().position(|(index, (_, needs))| {
+                graph
+                    .iter()
+                    .enumerate()
+                    .all(|(other, (keys, _))| other == index || needs.is_disjoint(keys))
+            });
+            let Some(leaf) = leaf else {
+                return Ok(false);
+            };
+            graph.swap_remove(leaf);
+        }
+        Ok(true)
+    }
+
+    fn read(paths: impl IntoIterator<Item = PathBuf>, root: &Contributions) -> Self {
+        let mut entries = Vec::new();
+        let mut available = provider_keys(root);
+        for path in paths {
+            if let Ok((provides, requires, conditional, library_count, distribution_bytes)) =
+                provider_summary(&path)
+            {
+                available.extend(provides.iter().cloned());
+                entries.push(ProviderEntry {
+                    distribution_bytes,
+                    library_count,
+                    path,
+                    provides,
+                    requires,
+                    conditional,
+                    activated: Requirements::new(),
+                });
+            }
+        }
+        // Only a concrete provider can seed a chain. A cycle cannot make itself available.
+        let mut waiting = std::collections::HashMap::<&str, Vec<usize>>::new();
+        let mut counts = Vec::new();
+        for entry in &entries {
+            for (key, needs) in &entry.conditional {
+                let mut missing = 0usize;
+                for need in needs.iter().filter(|key| !available.contains(*key)) {
+                    if !super::runtime::platform_module_cached(need) {
+                        waiting.entry(need).or_default().push(counts.len());
+                        missing += 1;
+                    }
+                }
+                counts.push((key, missing));
+            }
+        }
+        let mut ready: Vec<_> = counts
+            .iter()
+            .filter(|(_, count)| *count == 0)
+            .map(|(key, _)| *key)
+            .collect();
+        while let Some(key) = ready.pop() {
+            if available.insert(key.clone()) {
+                for index in waiting.remove(key.as_str()).unwrap_or_default() {
+                    let (next, count) = &mut counts[index];
+                    *count -= 1;
+                    if *count == 0 {
+                        ready.push(*next);
+                    }
+                }
+            }
+        }
+        Self { entries, available }
+    }
+}
+
 /// Immutable copies of matching installed archives, collected before the trust prompt.
 #[derive(Default)]
 pub struct WindowDependencies {
@@ -1511,11 +1900,40 @@ pub struct WindowDependencies {
     unmatched_requirements: Vec<String>,
     unmatched_archive_requesters: std::collections::BTreeMap<String, Vec<usize>>,
     archive_dependency_depth: usize,
+    provider_imports: Vec<Vec<usize>>,
+    private_modules: std::collections::BTreeSet<String>,
     platform_modules: std::collections::BTreeSet<String>,
     available: std::collections::HashSet<String>,
 }
 
 impl WindowDependencies {
+    /// Optional catalog downloads inferred from approved archives. Never add these
+    /// hints to descriptor capabilities. Staging repeats ownership and digest checks.
+    #[cfg(target_os = "macos")]
+    pub fn inferred_library_modules(archives: &[PathBuf]) -> Result<Vec<String>> {
+        ensure!(archives.len() <= 13, "Too many plugin archives");
+        let work = tempfile::tempdir()?;
+        let mut budget = super::MAX_PLUGIN_LIBRARIES_TOTAL;
+        let mut jars = Vec::new();
+        for (index, path) in archives.iter().enumerate() {
+            let folder = work.path().join(index.to_string());
+            std::fs::create_dir(&folder)?;
+            let file = File::open(path)?;
+            let metadata = file.metadata()?;
+            ensure!(
+                metadata.is_file() && metadata.len() <= super::MAX_PLUGIN_ARCHIVE,
+                "Invalid plugin library input"
+            );
+            jars.extend(super::stage_libraries(
+                file,
+                &folder,
+                &mut budget,
+                128 - jars.len(),
+            )?);
+        }
+        super::runtime::inferred_libraries(&jars)
+    }
+
     /// Stage the exact private classpath used in the window opening frame.
     /// The caller owns the empty destination and its lifetime.
     pub fn stage_window_layout(
@@ -1580,8 +1998,11 @@ impl WindowDependencies {
     /// Add verified-catalog modules explicitly selected by the host for this launch.
     /// Uses the same module identities as descriptor requirements, including the `module:` prefix.
     pub fn with_platform_modules(mut self, modules: &[String]) -> Result<Self> {
+        // An explicitly requested batch must fit independently of any installed
+        // parent. Descriptor requirements have their own validated closure.
         ensure!(
-            modules.len() <= super::runtime::MAX_PLATFORM_MODULES,
+            modules.len() <= 64
+                && super::runtime::host_module_budget_fits(&modules.iter().cloned().collect()),
             "Too many requested platform modules"
         );
         for module in modules {
@@ -1596,7 +2017,7 @@ impl WindowDependencies {
             self.platform_modules.insert(module.clone());
         }
         ensure!(
-            self.platform_modules.len() <= super::runtime::MAX_PLATFORM_MODULES,
+            super::runtime::registered_budget_fits(&self.platform_modules),
             "Too many requested platform modules"
         );
         self.available.extend(self.platform_modules.iter().cloned());
@@ -1609,6 +2030,11 @@ impl WindowDependencies {
 
     pub fn paths(&self) -> impl Iterator<Item = &Path> {
         self.archives.iter().map(|(path, _)| path.as_path())
+    }
+
+    /// Repeated content modules kept local to the archives that bundle them.
+    pub fn private_modules(&self) -> impl Iterator<Item = &str> {
+        self.private_modules.iter().map(String::as_str)
     }
 
     /// Mandatory or explicitly requested requirements without an archive provider in this plan.
@@ -1686,6 +2112,14 @@ impl WindowDependencies {
                 budget,
                 128 - jars.len(),
             )?);
+            let imports = self
+                .provider_imports
+                .get(index)
+                .context("Missing provider graph")?;
+            let mut links = File::create_new(destination.join(".potpourri-links"))?;
+            for dependency in imports {
+                writeln!(links, "{dependency}")?;
+            }
             providers.push(start..jars.len());
         }
         jars.extend(super::runtime::stage_platform_modules(
@@ -1719,17 +2153,41 @@ impl WindowDependencies {
             .filter(|key| super::runtime::platform_module_cached(key))
             .map(str::to_owned)
             .collect::<std::collections::BTreeSet<_>>();
-        for path in candidates {
-            if let Ok(manifest) = inspect(path) {
-                available.extend(
-                    manifest
-                        .provides
-                        .into_iter()
-                        .filter(|key| declared.contains(key.as_str())),
-                );
-            }
+        let mut paths = candidates.to_vec();
+        paths.sort();
+        paths.dedup();
+        let mut catalog = ProviderIndex::read(
+            paths.into_iter().filter(|path| {
+                path.metadata()
+                    .is_ok_and(|m| m.is_file() && m.len() <= 32 * 1024 * 1024)
+            }),
+            root,
+        );
+        available.extend(
+            declared
+                .into_iter()
+                .filter(|key| catalog.available.contains(*key))
+                .map(str::to_owned),
+        );
+        let mut needed = root.requires.clone();
+        needed.extend(available.iter().cloned());
+        if catalog.fits(root, &needed).unwrap_or(false) {
+            return available.into_iter().collect();
         }
-        available.into_iter().collect()
+        // Keep mandatory dependencies and add feasible optional branches in a
+        // deterministic order. Never let an optional cycle disable the root.
+        let mut chosen = root.requires.clone();
+        available
+            .into_iter()
+            .filter(|key| {
+                chosen.insert(key.clone());
+                if catalog.fits(root, &chosen).unwrap_or(false) {
+                    return true;
+                }
+                chosen.remove(key);
+                false
+            })
+            .collect()
     }
 
     /// Resolve the mandatory graph plus the optional requirements selected by the caller.
@@ -1777,7 +2235,7 @@ impl WindowDependencies {
             false
         });
         ensure!(
-            self.platform_modules.len() <= super::runtime::MAX_PLATFORM_MODULES,
+            super::runtime::registered_budget_fits(&self.platform_modules),
             "Too many requested platform modules"
         );
         Ok(())
@@ -1792,37 +2250,45 @@ impl WindowDependencies {
         if remaining.is_empty() {
             return Ok(result);
         }
-        let mut provided = root.provides.clone();
+        let mut provided = provider_keys(root);
         remaining.retain(|key| !provided.contains(key));
         result.resolve_platform_requirements(&mut remaining, &mut provided)?;
-        let mut graph = vec![(root.provides.clone(), remaining.clone(), 0usize)];
+        let mut graph = vec![(provider_keys(root), remaining.clone(), 0usize)];
         let mut candidates = candidates;
         candidates.sort();
         candidates.dedup();
-        let mut catalog = Vec::new();
-        for path in candidates {
-            if let Ok(manifest) = inspect(&path) {
-                catalog.push((path, manifest.provides));
-            }
-        }
+        let mut catalog = ProviderIndex::read(candidates, root);
         let mut total = 0;
-        while let Some((index, _)) = catalog
-            .iter()
-            .enumerate()
-            .find(|(_, (_, keys))| !keys.is_disjoint(&remaining))
-        {
-            let (path, keys) = catalog.remove(index);
-            ensure!(
-                keys.is_disjoint(&provided),
-                "Conflicting plugin modules in {}",
-                path.display()
-            );
-            ensure!(
-                !catalog
-                    .iter()
-                    .any(|(_, other)| keys.intersection(&remaining).any(|key| other.contains(key))),
-                "Multiple installed plugins provide the same required module"
-            );
+        let (mut selected, expanded) = catalog.select(&provided, &remaining)?;
+        let mut optional_imports = Vec::<Requirements>::new();
+        while !selected.is_empty() {
+            let index = selected
+                .iter()
+                .copied()
+                .find(|index| {
+                    let entry = &catalog.entries[*index];
+                    !entry.provides.is_disjoint(&remaining)
+                        || !entry.activated.is_disjoint(&remaining)
+                })
+                .context("Disconnected plugin dependency plan")?;
+            selected.remove(&index);
+            let entry = &catalog.entries[index];
+            let path = entry.path.clone();
+            let mut keys = entry.provides.clone();
+            keys.extend(entry.activated.iter().cloned());
+            // Independently selected archives can each bundle the same content module.
+            // Never merge their plugin IDs, shadow host modules, or elect an arbitrary
+            // provider for an explicitly requested ambiguous capability.
+            for key in keys.intersection(&provided) {
+                ensure!(
+                    key.starts_with("module:")
+                        && !result.platform_modules.contains(key)
+                        && !expanded.contains(key),
+                    "Conflicting plugin modules in {}: {key}",
+                    path.display()
+                );
+                result.private_modules.insert(key.clone());
+            }
             ensure!(result.archives.len() < 12, "Too many plugin dependencies");
             let mut snapshot = tempfile::NamedTempFile::new()?;
             let file = std::fs::File::open(&path)?;
@@ -1833,17 +2299,65 @@ impl WindowDependencies {
                 size <= 32 * 1024 * 1024 && total <= 64 * 1024 * 1024,
                 "Plugin dependencies exceed size limit"
             );
-            let manifest = inspect(snapshot.path())?;
+            let mut manifest = inspect(snapshot.path())?;
             ensure!(
-                manifest.provides == keys,
+                provider_keys(&manifest) == entry.provides
+                    && manifest.requires == entry.requires
+                    && conditional_modules(&manifest) == entry.conditional,
                 "Plugin dependency changed during inspection"
             );
+            for key in &entry.activated {
+                if let Some(needs) = entry.conditional.get(key) {
+                    manifest.requires.extend(needs.iter().cloned());
+                }
+            }
             provided.extend(keys.iter().cloned());
             remaining.extend(manifest.requires.iter().cloned());
+            optional_imports.push(
+                Self::optional_requirements(&manifest)
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+            );
             graph.push((keys, manifest.requires, 0));
             remaining.retain(|key| !provided.contains(key));
             result.resolve_platform_requirements(&mut remaining, &mut provided)?;
             result.archives.push((path, snapshot));
+        }
+        for (index, (_, requires, _)) in graph.iter().skip(1).enumerate() {
+            let imports = graph
+                .iter()
+                .skip(1)
+                .enumerate()
+                .filter_map(|(other, (keys, _, _))| {
+                    (index != other && !requires.is_disjoint(keys)).then_some(other)
+                })
+                .collect();
+            result.provider_imports.push(imports);
+        }
+        // Optional imports can only reference selected providers. Install mandatory edges
+        // first so an optional back edge can never invalidate the required graph.
+        for (source, optional) in optional_imports.iter().enumerate() {
+            for (target, (keys, _, _)) in graph.iter().skip(1).enumerate() {
+                if source == target
+                    || result.provider_imports[source].contains(&target)
+                    || !optional
+                        .intersection(keys)
+                        .any(|key| !result.private_modules.contains(key))
+                {
+                    continue;
+                }
+                let mut pending = vec![target];
+                let mut reachable = std::collections::HashSet::new();
+                while let Some(node) = pending.pop() {
+                    if reachable.insert(node) {
+                        pending.extend(result.provider_imports[node].iter().copied());
+                    }
+                }
+                if !reachable.contains(&source) {
+                    result.provider_imports[source].push(target);
+                }
+            }
         }
         // The graph uses the immutable provider manifests and follows archive order.
         // Capture the direct requester for each transitive gap before the depth pass consumes it.
@@ -1901,7 +2415,11 @@ impl WindowDependencies {
             }
             result.resolve_platform_requirements(&mut remaining, &mut provided)?;
         }
-        result.available = provided.difference(&root.provides).cloned().collect();
+        result.available = provided
+            .difference(&provider_keys(root))
+            .filter(|key| !result.private_modules.contains(*key))
+            .cloned()
+            .collect();
         result
             .unmatched_archive_requesters
             .retain(|key, _| remaining.contains(key));
@@ -1919,6 +2437,7 @@ pub struct WindowPlan {
     dependencies: WindowDependencies,
     descriptors: Option<crate::contributions::WindowDescriptors>,
     frontend_inventory: bool,
+    source: PathBuf,
 }
 
 impl WindowPlan {
@@ -1952,6 +2471,7 @@ impl WindowPlan {
             dependencies,
             descriptors,
             frontend_inventory,
+            source: path.to_owned(),
         })
     }
 
@@ -2011,6 +2531,9 @@ pub enum WindowMode {
     Dedicated,
     Shared,
     DedicatedWithCommands,
+    /// The archive was accepted at installation. All such plugins use one process,
+    /// except one that already made it fail.
+    Installed,
 }
 
 impl Session {
@@ -2066,7 +2589,14 @@ impl Session {
         mode: WindowMode,
     ) -> Result<Self> {
         ensure!(!STOPPING.load(Ordering::Acquire), "Window manager stopped");
-        let sender = if mode == WindowMode::Shared {
+        let common = mode == WindowMode::Installed && !quarantined(&plan.source);
+        let sender = if common {
+            INSTALLED
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get_or_insert_with(|| worker_pool(IDLE, WorkerProfile::Installed))
+                .clone()
+        } else if mode == WindowMode::Shared {
             let shared = &SHARED;
             #[cfg(target_os = "macos")]
             let shared = if uses_service_pool(spec) {
@@ -2078,9 +2608,14 @@ impl Session {
                 .get_or_init(|| pool(shared_idle_timeout(spec)))
                 .clone()
         } else {
-            worker_pool(Duration::ZERO, mode == WindowMode::DedicatedWithCommands)
+            let profile = if mode == WindowMode::Dedicated {
+                WorkerProfile::Restricted
+            } else {
+                WorkerProfile::Commands
+            };
+            worker_pool(Duration::ZERO, profile)
         };
-        Self::start(plan, spec, project, root, sender)
+        Self::start(plan, spec, project, root, sender, common)
     }
 
     fn start(
@@ -2089,6 +2624,7 @@ impl Session {
         project: &str,
         root: Option<&Path>,
         sender: WindowSender,
+        common: bool,
     ) -> Result<Self> {
         ensure!(!HOST.is_empty(), "Rebuild with JDK 17+");
         let WindowPlan {
@@ -2096,6 +2632,7 @@ impl Session {
             manifest,
             dependencies,
             descriptors,
+            source,
             ..
         } = plan;
         drop(descriptors);
@@ -2157,6 +2694,8 @@ impl Session {
             .as_ref()
             .map_or_else(Arc::default, generation::Lease::closing_flag);
         let resources = WindowResources {
+            installed: common.then_some(source),
+            services: uses_service_pool(spec),
             closing: closing.clone(),
             _directory: directory,
             _generation: generation,
@@ -2577,7 +3116,10 @@ mod tests {
             (5, "Refresh"),
             (0, "Log"),
             (TASK_PROGRESS_RECORD, "\0\0Deploy\0Waiting\0First\0"),
-            (TASK_PROGRESS_RECORD, "\x01\x32Deploy\0Waiting\0Second\0Cancel Deploy"),
+            (
+                TASK_PROGRESS_RECORD,
+                "\x01\x32Deploy\0Waiting\0Second\0Cancel Deploy",
+            ),
             (TASK_PROGRESS_RECORD, "\x02\0Deploy\0Waiting\0Third\0"),
             (5, "Close"),
         ] {
@@ -2593,12 +3135,21 @@ mod tests {
                 Control::Tab(_),
                 Control::Button { index: 0, .. },
                 Control::Tab(_),
-                Control::Progress(WindowProgress { state: ProgressState::Running(None), cancel: None, .. }),
+                Control::Progress(WindowProgress {
+                    state: ProgressState::Running(None),
+                    cancel: None,
+                    ..
+                }),
                 Control::Progress(WindowProgress {
                     state: ProgressState::Running(Some(50)),
-                    cancel: Some(ProgressCancel { index: 1, .. }), ..
+                    cancel: Some(ProgressCancel { index: 1, .. }),
+                    ..
                 }),
-                Control::Progress(WindowProgress { state: ProgressState::Cancelling, cancel: None, .. }),
+                Control::Progress(WindowProgress {
+                    state: ProgressState::Cancelling,
+                    cancel: None,
+                    ..
+                }),
                 Control::Button { index: 2, .. },
             ]
         ));
@@ -2765,6 +3316,8 @@ mod tests {
         worker.sessions.insert(
             1,
             WindowResources {
+                installed: None,
+                services: false,
                 closing: Arc::default(),
                 _directory: first,
                 _generation: None,
@@ -2773,6 +3326,8 @@ mod tests {
         worker.sessions.insert(
             2,
             WindowResources {
+                installed: None,
+                services: false,
                 closing: Arc::default(),
                 _directory: last,
                 _generation: None,
@@ -2855,11 +3410,15 @@ mod tests {
         let closing = Arc::new(AtomicBool::new(false));
         let peer_closing = Arc::new(AtomicBool::new(false));
         let mut abandoned = Some(WindowResources {
+            installed: None,
+            services: false,
             closing: closing.clone(),
             _directory: tempfile::tempdir()?,
             _generation: None,
         });
         let peer = WindowResources {
+            installed: None,
+            services: false,
             closing: peer_closing.clone(),
             _directory: tempfile::tempdir()?,
             _generation: None,
@@ -3017,6 +3576,74 @@ mod tests {
         assert!(read_frame(&mut u32::MAX.to_be_bytes().as_slice()).is_err());
     }
     #[test]
+    fn only_the_common_process_gets_the_larger_limits() {
+        let arguments = |profile| {
+            window_command(profile)
+                .get_args()
+                .map(|argument| argument.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        let last_heap = |profile| {
+            arguments(profile)
+                .into_iter()
+                .rfind(|argument| argument.starts_with("-Xmx"))
+        };
+        // The last value wins in both supported virtual machines.
+        assert_eq!(
+            last_heap(WorkerProfile::Installed).as_deref(),
+            Some("-Xmx256m")
+        );
+        assert_eq!(
+            last_heap(WorkerProfile::Commands),
+            last_heap(WorkerProfile::Restricted)
+        );
+        assert_ne!(
+            last_heap(WorkerProfile::Commands).as_deref(),
+            Some("-Xmx256m")
+        );
+        assert!(WorkerProfile::Installed.commands() && !WorkerProfile::Restricted.commands());
+    }
+    #[test]
+    #[ignore = "Runs installed plugin windows and stops their common process"]
+    fn installed_windows_share_a_process_until_one_breaks_it() -> Result<()> {
+        let mut first = tempfile::NamedTempFile::new()?;
+        first.write_all(super::super::DEMO)?;
+        let mut second = tempfile::NamedTempFile::new()?;
+        second.write_all(super::super::DEMO)?;
+        let spec = &inspect(first.path())?.windows[0];
+        let open = |path: &Path| {
+            Session::open_with_dependencies(
+                path,
+                spec,
+                "Demo",
+                WindowMode::Installed,
+                WindowDependencies::default(),
+            )
+        };
+        let mut a = open(first.path())?;
+        let b = open(second.path())?;
+        let common = a.process_id();
+        assert_eq!(common, b.process_id());
+        assert!(
+            Command::new("kill")
+                .args(["-9", &common.to_string()])
+                .status()?
+                .success()
+        );
+        assert!(a.click(0).is_err());
+        assert!(quarantined(first.path()) && !quarantined(second.path()));
+        drop((a, b));
+
+        let alone = open(first.path())?;
+        let other = open(second.path())?;
+        let peer = open(second.path())?;
+        assert_ne!(alone.process_id(), other.process_id());
+        assert_eq!(other.process_id(), peer.process_id());
+        renew_installed_process();
+        assert_ne!(open(second.path())?.process_id(), other.process_id());
+        Ok(())
+    }
+    #[test]
     #[ignore = "Runs two windows and checks worker reuse and eviction"]
     fn shared_windows() -> Result<()> {
         let mut file = tempfile::NamedTempFile::new()?;
@@ -3030,6 +3657,7 @@ mod tests {
                 name,
                 None,
                 tx.clone(),
+                false,
             )
         };
         let mut a = launch("A")?;
@@ -3466,6 +4094,8 @@ mod tests {
         };
         let saved = AtomicUsize::new(1);
         let old_resources = WindowResources {
+            installed: None,
+            services: false,
             closing: old.closing_flag(),
             _directory: tempfile::tempdir()?,
             _generation: Some(old),
@@ -3762,15 +4392,28 @@ mod tests {
         assert!(legacy.editor_tab_ids.is_empty());
         let current = receive(&mut frame(&[(1, 41), (5, 42)], false).as_slice()).unwrap();
         assert_eq!(current.controls.len(), legacy.controls.len());
-        assert!(matches!(current.controls[3], Control::Button { index: 0, .. }));
-        assert!(matches!(current.controls[6], Control::Button { index: 1, .. }));
-        assert!(matches!(&current.controls[5], Control::Label(text) if text == "partial final line"));
+        assert!(matches!(
+            current.controls[3],
+            Control::Button { index: 0, .. }
+        ));
+        assert!(matches!(
+            current.controls[6],
+            Control::Button { index: 1, .. }
+        ));
+        assert!(
+            matches!(&current.controls[5], Control::Label(text) if text == "partial final line")
+        );
         assert_eq!(current.editor_tab_ids.get(&1).unwrap().get(), 41);
         assert_eq!(current.editor_tab_ids.get(&4).unwrap().get(), 42);
         assert_eq!(current.editor_selection.unwrap().revision.get(), 3);
         for pairs in [
-            vec![(1, 0)], vec![(2, 41)], vec![(3, 41)], vec![(50, 41)],
-            vec![(1, u64::MAX)], vec![(1, 41), (5, 41)], vec![(1, 41), (1, 42)],
+            vec![(1, 0)],
+            vec![(2, 41)],
+            vec![(3, 41)],
+            vec![(50, 41)],
+            vec![(1, u64::MAX)],
+            vec![(1, 41), (5, 41)],
+            vec![(1, 41), (1, 42)],
         ] {
             assert!(receive(&mut frame(&pairs, false).as_slice()).is_err());
         }

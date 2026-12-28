@@ -76,7 +76,14 @@ public class AbstractBundle {
     }
 
     public static String message(ResourceBundle bundle, String key, Object... args) {
-        String pattern = bundle.getString(key);
+        String pattern;
+        try {
+            pattern = bundle.getString(key);
+        } catch (MissingResourceException missing) {
+            // A missing label must not close the view that shows it. The platform prints the key too.
+            com.intellij.openapi.diagnostic.Logger.getInstance(AbstractBundle.class).warn(missing.getMessage());
+            return "!" + key + "!";
+        }
         return args.length == 0 ? pattern : MessageFormat.format(pattern, args);
     }
 
@@ -96,11 +103,7 @@ public class AbstractBundle {
     }
 
     public String messageOrNull(String key, Object... args) {
-        try {
-            return getMessage(key, args);
-        } catch (MissingResourceException missing) {
-            return null;
-        }
+        return getResourceBundle().containsKey(key) ? getMessage(key, args) : null;
     }
 
     public String messageOrDefault(String key, String fallback, Object... args) {

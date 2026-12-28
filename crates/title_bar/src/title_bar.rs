@@ -851,7 +851,7 @@ impl TitleBar {
                 self.stop_press.control(
                     &self.stop_focus,
                     stop_target,
-                    toolbar::main_icon_button(stop_id)
+                    toolbar::main_icon_button(stop_id, cx)
                         .debug_selector(move || stop_id.into())
                         .aria_label(stop_label)
                         .disabled(stop_target.is_none())
@@ -863,7 +863,11 @@ impl TitleBar {
                         } else {
                             Icon::new(IconName::Stop)
                                 .size(IconSize::Custom(toolbar::icon_size()))
-                                .color(Color::Muted)
+                                .color(if toolbar::compact_islands(cx) {
+                                    Color::Disabled
+                                } else {
+                                    Color::Muted
+                                })
                                 .into_any_element()
                         })
                         .tooltip(move |window, cx| {
@@ -935,14 +939,14 @@ impl TitleBar {
     ) -> AnyElement {
         let trigger = ButtonLike::new("choose-run-configuration")
             .debug_selector(|| "choose-run-configuration".into())
-            .height(toolbar::MAIN_BUTTON_SIZE.into())
+            .height(toolbar::main_button_size(cx).into())
             .aria_label("Choose a workspace task")
             .aria_value(configuration.clone())
             .tab_index(0isize)
             .when_else(
                 compact,
                 |button| {
-                    button.width(toolbar::MAIN_BUTTON_SIZE).child(
+                    button.width(toolbar::main_button_size(cx)).child(
                         Icon::new(IconName::ListTree).size(IconSize::Custom(toolbar::icon_size())),
                     )
                 },
@@ -1036,7 +1040,7 @@ impl TitleBar {
         icon: &str,
         cx: &App,
     ) -> ButtonLike {
-        toolbar::main_icon_button(id)
+        toolbar::main_icon_button(id, cx)
             .aria_label(label)
             .tab_index(0isize)
             .child(Self::toolbar_icon(icon, cx))
@@ -1420,8 +1424,8 @@ impl TitleBar {
                     .debug_selector(|| "project-name-trigger".into())
                     .when(compact, |button| {
                         button
-                            .width(toolbar::MAIN_BUTTON_SIZE)
-                            .height(toolbar::MAIN_BUTTON_SIZE.into())
+                            .width(toolbar::main_button_size(cx))
+                            .height(toolbar::main_button_size(cx).into())
                     })
                     .aria_label(display_name.clone())
                     .aria_description("Open or switch projects")
@@ -1631,8 +1635,10 @@ impl TitleBar {
                     )
                     .debug_selector(|| "worktree-picker-trigger".into())
                     .aria_label(display_label)
-                    .when(compact, |button| button.width(toolbar::MAIN_BUTTON_SIZE))
-                    .max_width(label_width + toolbar::MAIN_BUTTON_SIZE.to_pixels(window_rem))
+                    .when(compact, |button| {
+                        button.width(toolbar::main_button_size(cx))
+                    })
+                    .max_width(label_width + toolbar::main_button_size(cx).to_pixels(window_rem))
                     .truncate(true)
                     .selected_style(ButtonStyle::Tinted(TintColor::Accent))
                     .label_size(LabelSize::Small)
@@ -1672,8 +1678,8 @@ impl TitleBar {
                     compact,
                     |button| {
                         button
-                            .width(toolbar::MAIN_BUTTON_SIZE)
-                            .height(toolbar::MAIN_BUTTON_SIZE.into())
+                            .width(toolbar::main_button_size(cx))
+                            .height(toolbar::main_button_size(cx).into())
                             .child(Self::toolbar_icon("vcs", cx))
                     },
                     |button| {

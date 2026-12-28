@@ -35,6 +35,9 @@ pub struct WindowSpec {
 }
 #[derive(Debug, Default)]
 pub struct Contributions {
+    /// Number of staged plugin libraries used to plan optional dependencies.
+    pub library_count: usize,
+    pub distribution_bytes: u64,
     pub provides: HashSet<String>,
     pub requires: HashSet<String>,
     pub optional_dependencies: BTreeSet<OptionalDependency>,
@@ -333,8 +336,8 @@ impl Registry {
                         ensure!(
                             point.len() <= 512
                                 && contract.len() <= 512
-                                && [point.as_str(), contract].iter().all(|value| value
-                                    .chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '$' | '_'))),
+                                && point.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '$' | '_' | '-'))
+                                && contract.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '$' | '_')),
                             "Invalid project extension point"
                         );
                         let key = format!("@projectExtensionPoint:{point}");
@@ -397,7 +400,11 @@ impl Registry {
                         "referenceProviderType" => ("key", "implementationClass"),
                         _ => ("language", "implementationClass"),
                     };
-                    let language = attr(node, key_attribute);
+                    let language = if tag == "psi.referenceContributor" && !node.has_attribute("language") {
+                        "any"
+                    } else {
+                        attr(node, key_attribute)
+                    };
                     let implementation = attr(node, class_attribute);
                     ensure!(
                         !language.trim().is_empty()
@@ -973,6 +980,21 @@ pub(crate) fn local_content_modules<'a>(
     if !plugin.is_empty() {
         provided.insert(format!("plugin:{plugin}"));
     }
+    // Legacy module IDs are aliases used by <depends>, not content descriptors.
+    for node in root
+        .root_element()
+        .children()
+        .filter(|n| n.has_tag_name("module"))
+    {
+        if let Some(alias) = node.attribute("value").map(str::trim)
+            && !alias.is_empty()
+            && alias.len() <= 512
+            && !alias.chars().any(|c| c.is_control() || c.is_whitespace())
+            && !alias.contains(['/', ':', '\\'])
+        {
+            provided.insert(format!("alias:{alias}"));
+        }
+    }
     let mut required_locally = HashSet::new();
     collect_dependencies(root, &mut required_locally, &mut BTreeSet::new());
     for module in &modules {
@@ -1153,7 +1175,7 @@ impl WindowDescriptors {
 }
 
 pub(crate) fn inspect_file(
-    file: std::fs::File,
+    mut file: std::fs::File,
     external: &HashSet<String>,
     include_inactive: bool,
 ) -> Result<(Contributions, Option<WindowDescriptors>)> {
@@ -1163,6 +1185,22 @@ pub(crate) fn inspect_file(
         file.metadata()?.len() <= MAX_ARCHIVE_BYTES,
         "Plugin archive too large"
     );
+    // Estimate the full window distribution, including resources outside lib/.
+    // Extraction still enforces the actual byte budget on immutable snapshots.
+    let distribution_bytes = {
+        let mut archive = zip::ZipArchive::new(&mut file)?;
+        ensure!(archive.len() <= 20000, "Too many archive entries");
+        if archive.file_names().any(|name| name == "META-INF/plugin.xml") {
+            archive.into_inner().metadata()?.len()
+        } else {
+            let mut size = 0u64;
+            for index in 0..archive.len() {
+                size = size.saturating_add(archive.by_index_raw(index)?.size());
+            }
+            size
+        }
+    };
+    file.rewind()?;
     let staging = tempfile::Builder::new()
         .prefix("potpourri-metadata-")
         .tempdir()?;
@@ -1211,7 +1249,7 @@ pub(crate) fn inspect_file(
             }
         }
     }
-    let (result, can_resolve) = collect_declarations(
+    let (mut result, can_resolve) = collect_declarations(
         &descriptors,
         &mut registry,
         &libraries,
@@ -1219,6 +1257,7 @@ pub(crate) fn inspect_file(
         external,
         include_inactive,
     )?;
+    result.distribution_bytes = distribution_bytes;
     let snapshot = can_resolve.then_some(WindowDescriptors {
         descriptors,
         texts: registry.texts,
@@ -1420,6 +1459,7 @@ fn collect_declarations(
         })
         .collect();
     let mut result = registry.finish();
+    result.library_count = libraries.len();
     result.inactive_content_modules = inactive_content_modules;
     result.frontend_graph = frontend_graph;
     result.frontend_scan_error = frontend_scan_error;
@@ -1445,6 +1485,30 @@ mod metadata_ab;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hyphenated_plugin_id_and_unqualified_reference_contributor() -> Result<()> {
+        let xml = r#"<idea-plugin><id>demo-tools</id>
+            <extensionPoints>
+              <extensionPoint name="project" area="IDEA_PROJECT" interface="demo.Contract"/>
+            </extensionPoints>
+            <extensions defaultExtensionNs="com.intellij">
+              <psi.referenceContributor implementation="demo.AllLanguages"/>
+            </extensions>
+        </idea-plugin>"#;
+        let mut registry = Registry::default();
+        registry.xml(&Document::parse(xml)?)?;
+        let bindings = registry.action_bindings()?;
+        assert!(bindings.iter().any(|(key, value)| {
+            key == "@projectExtensionPoint:demo-tools.project" && value == "demo.Contract"
+        }));
+        assert!(bindings.iter().any(|(key, value)| {
+            key.starts_with("@psi.referenceContributor:any:") && value == "demo.AllLanguages"
+        }));
+        let invalid = xml.replace("demo.Contract", "demo.Bad-Contract");
+        assert!(Registry::default().xml(&Document::parse(&invalid)?).is_err());
+        Ok(())
+    }
 
     #[test]
     fn project_extension_point_keeps_contract_and_order() -> Result<()> {

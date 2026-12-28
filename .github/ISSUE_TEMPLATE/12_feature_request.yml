@@ -1,0 +1,26 @@
+name: Suggest a Jzedi improvement
+description: Describe a development workflow that Jzedi could improve.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This report will be public. Remove tokens, personal paths, source code and private URLs. Do not upload a full project, configuration or log.
+  - type: textarea
+    id: steps
+    attributes:
+      label: Workflow
+      description: What were you trying to accomplish? How do you do it today and what outcome would help?
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Jzedi version, build and macOS version
+      placeholder: Jzedi 0.1.30 (64), macOS 15.1, Apple Silicon
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Additional details
+      description: If relevant, include the extension name, version and source (Zed or IntelliJ), the last working build and a short redacted error excerpt.

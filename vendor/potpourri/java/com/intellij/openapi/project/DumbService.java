@@ -22,6 +22,7 @@ public class DumbService {
 
     private final Project project;
     private DumbService(Project project) { this.project = project; }
+    public Project getProject() { return project; }
     public static DumbService getInstance(Project project) { return project.getService(DumbService.class); }
     public static boolean isDumb(Project project) { return getInstance(project).isDumb(); }
     public boolean isDumb() { return false; }

@@ -127,10 +127,10 @@ def expected_diff_layout(settings):
     return None
 
 
-def violations(measured, expected_dock_width=None, expected_layout=None):
+def violations(measured, expected_dock_width=None, expected_layout=None, *, rail_width=35):
     scale = measured["density"] * measured["zoom"]
     failed = []
-    for key, target in [("rail_left_px", 37), ("rail_right_px", 37), ("gap_px", 5)]:
+    for key, target in [("rail_left_px", rail_width), ("rail_right_px", rail_width), ("gap_px", 5)]:
         value = measured[key]
         if value is not None and abs(value - target * scale) > 1:
             failed.append(key)
@@ -182,8 +182,9 @@ def measure(path):
             measured.update(diff_layout(image.load(), image.width, image.height, density))
     dock = metadata["settings"]["git_panel"]["default_width"] if metadata["mode"] == "changes" else None
     expected = expected_diff_layout(metadata["settings"]) if metadata["mode"] == "diff" else None
+    rail = 35 if metadata["settings"].get("theme") in ("Islands Dark", "Islands Light") else 37
     return {"view": path.stem, "sha256": digest, "preview": metadata["preview"], "sources": receipt["sources"],
-            "metrics": measured, "violations": violations(measured, dock, expected)}
+            "metrics": measured, "violations": violations(measured, dock, expected, rail_width=rail)}
 
 
 def main():

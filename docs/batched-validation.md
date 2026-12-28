@@ -151,3 +151,16 @@ Le test exige deux arrêts sur la ligne 4 de fichiers homonymes. Il vérifie la 
 `script/check-jzedi-islands "/Applications/WebStorm.app" --strict` compare le rayon et l’espacement des panneaux, les couleurs de l’éditeur, les états Git et la coloration syntaxique pris en charge par l’importeur. Le rapport JSON distingue la variante sombre de la variante claire et indique les dimensions de repli des bordures relevées par `javap`. L’audit suit le nom de schéma déclaré dans le thème. Le fichier `Light.xml` peut appartenir à un autre schéma.
 
 Le mode strict signale un écart ou un relevé de bordures manquant. Pour comparer une autre version d’IntelliJ, omettre `--strict` et examiner les valeurs divergentes. Les contrôles portent sur les ressources et les constantes. Pour vérifier le rendu, comparer des captures avec la même fenêtre, la même échelle, le même fichier et le même état de focus. La commande `script/test-jzedi-islands` vérifie la sélection du schéma sans avoir besoin du JDK.
+
+## Panneau des modules sur macOS
+
+Le coordinateur peut préparer une cible de contrôle distincte du binaire de distribution. La fonctionnalité Cargo `modules-qa` ne s’active que sur macOS en mode debug. Elle sert à ouvrir le panneau avec la commande de l’IDE et à vérifier son état. Ne pas utiliser cette cible pour une livraison.
+
+```sh
+cargo build --locked -p zed --bin jzedi --features modules-qa
+script/test-jzedi-modules-mac "${CARGO_TARGET_DIR:-target}/debug/jzedi" "$OUTPUT"
+```
+
+Choisir un nouveau répertoire de résultats. Le pilote Python utilise AppKit, Quartz et Pillow. Il lance le même exécutable six fois avec les connexions IP sortantes bloquées et un profil temporaire distinct du profil utilisateur. Il vérifie la détection dans un dépôt mixte, les préférences Off puis Auto après redémarrage, l’ouverture du manifeste imbriqué et les deux barres de 35 points. Les captures sombre et claire et les résultats JSON restent dans le répertoire choisi.
+
+Les changements de préférence passent par la méthode de configuration du panneau. Ce test ne couvre ni les clics physiques, ni les raccourcis des commandes d'édition, ni le démarrage des serveurs de langage. Le projet est créé localement avec les serveurs de langage désactivés.

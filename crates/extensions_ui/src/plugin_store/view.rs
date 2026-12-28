@@ -794,7 +794,7 @@ impl Store {
                     })
                     .child(error.unwrap_or_else(|| {
                         if online {
-                            "Install checks free packages up to 32 MiB. Java actions are experimental and require confirmation.".into()
+                            "Install checks free packages up to 32 MiB. Plugins are experimental and run in trusted projects.".into()
                         } else {
                             "PotPourri  ·  Local library".into()
                         }
@@ -1560,6 +1560,9 @@ mod tests {
             } else {
                 cx.simulate_click(ready.center(), Modifiers::none());
             }
+            cx.run_until_parked();
+            assert_eq!(requests.load(Ordering::SeqCst), 0);
+            cx.simulate_prompt_answer("Install");
             cx.run_until_parked();
             fixture.read_with(cx, |fixture, cx| {
                 assert_eq!(fixture.store.read(cx).busy, Some(LISTING_ID));

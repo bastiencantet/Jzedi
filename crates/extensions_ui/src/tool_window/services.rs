@@ -1477,11 +1477,6 @@ impl PluginPanel {
                 .on_click(cx.listener(move |this, _, _, cx| this.select(window_id, cx))),
             );
         }
-        let jvm = if self.shared {
-            "Shared JVM"
-        } else {
-            "Dedicated JVM"
-        };
         header = header
             .child(div().flex_1())
             .when(self.busy, |h| {
@@ -1490,9 +1485,6 @@ impl PluginPanel {
                         .color(Color::Muted)
                         .size(LabelSize::Small),
                 )
-            })
-            .when(!compact, |h| {
-                h.child(Label::new(jvm).size(LabelSize::Small).color(Color::Muted))
             })
             .child(
                 toolbar::panel_button(
@@ -2708,14 +2700,14 @@ mod tests {
                     })
                     .child(div().id("start").track_focus(&self.start))
                     .child(service_detail_button(
-                        ("service-detail", 4),
+                        ("service-detail", 4_u32),
                         "Close inspection",
                         false,
                         &self.disabled,
                         |_, _, _| panic!("The disabled close action received input"),
                     ))
                     .child(service_detail_button(
-                        ("service-detail", 9),
+                        ("service-detail", 9_u32),
                         "Close inspection",
                         true,
                         &self.close,

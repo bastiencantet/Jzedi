@@ -63,7 +63,8 @@ use theme_settings::ThemeSettings;
 use ui::{
     ContextMenu, DecoratedIcon, IconDecoration, IconDecorationKind, IndentGuideColors,
     IndentGuideLayout, Indicator, KeyBinding, ListItem, PopoverMenu, ProjectEmptyState, ScrollAxes,
-    ScrollableHandle, Scrollbars, StickyCandidate, Tooltip, WithScrollbar, islands::tokens,
+    ScrollableHandle, Scrollbars, StickyCandidate, Tooltip, WithScrollbar,
+    islands::{tokens, toolbar},
     prelude::*,
 };
 use util::{
@@ -7290,12 +7291,35 @@ impl ProjectPanel {
         .children(open_files)
     }
 
-    fn render_view_options(&self) -> impl IntoElement {
+    fn render_new_entry_menu(&self, cx: &App) -> impl IntoElement {
+        let focus = self.focus_handle(cx);
+        PopoverMenu::new("project-new-entry")
+            .trigger_with_tooltip(
+                toolbar::panel_button("project-new-entry-button", IconName::Plus)
+                    .aria_label("New File or Directory…"),
+                Tooltip::text("New File or Directory…"),
+            )
+            .anchor(gpui::Anchor::TopRight)
+            .attach(gpui::Anchor::BottomRight)
+            .menu(move |window, cx| {
+                Some(ContextMenu::build(window, cx, |menu, _, _| {
+                    menu.context(focus.clone())
+                        .action("File", Box::new(NewFile))
+                        .action("Directory", Box::new(NewDirectory))
+                }))
+            })
+    }
+
+    fn render_view_options(&self, compact: bool) -> impl IntoElement {
+        let button = if compact {
+            toolbar::panel_button("project-view-options-button", IconName::IslandsOptions)
+        } else {
+            IconButton::new("project-view-options-button", IconName::Ellipsis)
+                .icon_size(IconSize::Small)
+        };
         PopoverMenu::new("project-view-options")
             .trigger_with_tooltip(
-                IconButton::new("project-view-options-button", IconName::Ellipsis)
-                    .icon_size(IconSize::Small)
-                    .aria_label("Project View Options"),
+                button.aria_label("Project View Options"),
                 Tooltip::text("Project View Options"),
             )
             .anchor(gpui::Anchor::TopRight)
@@ -7359,6 +7383,12 @@ impl Render for ProjectPanel {
         let active_entry = project.active_entry();
         // Keep the selector's chevron, two button insets and interior gap
         // visible even when the text must yield to the header actions.
+        let compact = toolbar::compact_islands(cx);
+        let reveal_label = if compact {
+            "Select Opened File"
+        } else {
+            "Reveal Active File"
+        };
         let selector_min_width = IconSize::Small.rems() + ui::DynamicSpacing::Base04.rems(cx) * 3.;
         let header = h_flex()
             .debug_selector(|| "project-panel-header".into())
@@ -7386,15 +7416,28 @@ impl Render for ProjectPanel {
                         .min_w_0()
                         .flex_wrap()
                         .justify_end()
-                        .gap_1()
+                        .when_else(compact, |row| row.gap_0(), |row| row.gap_1())
                         .when(has_worktree, |toolbar| {
                             toolbar
+                                .when(compact && !project.is_read_only(cx), |row| {
+                                    row.child(self.render_new_entry_menu(cx)).child(
+                                        div()
+                                            .flex_none()
+                                            .w(px(1.))
+                                            .h(toolbar::icon_size())
+                                            .bg(cx.theme().colors().border_variant),
+                                    )
+                                })
                                 .child(
                                     IconButton::new("reveal-active-file", IconName::Crosshair)
-                                        .icon_size(IconSize::Small)
+                                        .icon_size(if compact {
+                                            IconSize::Custom(toolbar::icon_size())
+                                        } else {
+                                            IconSize::Small
+                                        })
                                         .disabled(active_entry.is_none())
-                                        .aria_label("Reveal Active File")
-                                        .tooltip(Tooltip::text("Reveal Active File"))
+                                        .aria_label(reveal_label)
+                                        .tooltip(Tooltip::text(reveal_label))
                                         .on_click(cx.listener(|panel, _, window, cx| {
                                             let project = panel.project.clone();
                                             if let Some(entry) = project.read(cx).active_entry() {
@@ -7404,12 +7447,43 @@ impl Render for ProjectPanel {
                                             }
                                         })),
                                 )
-                                .child(
-                                    IconButton::new(
-                                        "collapse-project-tree",
-                                        IconName::FoldVertical,
+                                .when(compact, |row| {
+                                    row.child(
+                                        toolbar::panel_button(
+                                            "expand-project-selection",
+                                            IconName::ChevronUpDown,
+                                        )
+                                        .aria_label("Expand Selected")
+                                        .tooltip(Tooltip::text("Expand Selected"))
+                                        .disabled(
+                                            !self
+                                                .selected_entry(cx)
+                                                .is_some_and(|(_, entry)| entry.is_dir()),
+                                        )
+                                        .on_click(
+                                            cx.listener(|panel, _, window, cx| {
+                                                panel.expand_selected_entry_and_children(
+                                                    &ExpandSelectedEntryAndChildren,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
                                     )
-                                    .icon_size(IconSize::Small)
+                                })
+                                .child(
+                                    if compact {
+                                        toolbar::panel_button(
+                                            "collapse-project-tree",
+                                            IconName::ChevronDownUp,
+                                        )
+                                    } else {
+                                        IconButton::new(
+                                            "collapse-project-tree",
+                                            IconName::FoldVertical,
+                                        )
+                                        .icon_size(IconSize::Small)
+                                    }
                                     .aria_label("Collapse All")
                                     .tooltip(Tooltip::text("Collapse All"))
                                     .on_click(cx.listener(
@@ -7423,7 +7497,7 @@ impl Render for ProjectPanel {
                                     )),
                                 )
                         })
-                        .child(self.render_view_options()),
+                        .child(self.render_view_options(compact)),
                 )
             })
             .child(

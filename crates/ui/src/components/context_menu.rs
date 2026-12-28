@@ -100,7 +100,33 @@ pub struct ContextMenuEntry {
     show_end_slot_on_hover: bool,
 }
 
+fn islands_action_icon(name: &str) -> Option<IconName> {
+    Some(match name {
+        "editor::Cut" | "project_panel::Cut" => IconName::Scissors,
+        "editor::Copy" | "project_panel::Copy" => IconName::Copy,
+        "editor::Paste" | "project_panel::Paste" => IconName::IslandsPaste,
+        "editor::Undo" | "project_panel::Undo" => IconName::Undo,
+        "editor::Redo" | "project_panel::Redo" => IconName::IslandsRedo,
+        "project_panel::NewFile" => IconName::IslandsNewFile,
+        "project_panel::NewDirectory" => IconName::Folder,
+        "buffer_search::Deploy" | "search_everywhere::Toggle" => IconName::MagnifyingGlass,
+        "editor::Format" => IconName::IslandsReformat,
+        _ => return None,
+    })
+}
+
 impl ContextMenuEntry {
+    fn inferred_icon(&self) -> Option<IconName> {
+        if self.toggle.is_some()
+            || self.icon.is_some()
+            || self.custom_icon_path.is_some()
+            || self.custom_icon_svg.is_some()
+        {
+            return None;
+        }
+        islands_action_icon(self.action.as_ref()?.name())
+    }
+
     pub fn new(label: impl Into<SharedString>) -> Self {
         ContextMenuEntry {
             toggle: None,
@@ -1527,6 +1553,7 @@ impl ContextMenu {
         &self,
         ix: usize,
         item: &ContextMenuItem,
+        icon_column: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -1565,7 +1592,14 @@ impl ContextMenu {
                 .child(Label::new(label.clone()))
                 .into_any_element(),
             ContextMenuItem::Entry(entry) => self
-                .render_menu_entry(ix, entry, is_active_descendant(true), window, cx)
+                .render_menu_entry(
+                    ix,
+                    entry,
+                    is_active_descendant(true),
+                    icon_column,
+                    window,
+                    cx,
+                )
                 .into_any_element(),
             ContextMenuItem::CustomEntry {
                 entry_render,
@@ -1653,6 +1687,7 @@ impl ContextMenu {
                     label.clone(),
                     *icon,
                     *icon_color,
+                    icon_column,
                     is_active_descendant(true),
                     cx,
                 )
@@ -1666,6 +1701,7 @@ impl ContextMenu {
         label: SharedString,
         icon: Option<IconName>,
         icon_color: Option<Color>,
+        icon_column: bool,
         is_active_descendant: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -1795,6 +1831,13 @@ impl ContextMenu {
                             .child(
                                 h_flex()
                                     .gap(popup::ICON_LABEL_GAP)
+                                    .when(icon_column && icon.is_none(), |row| {
+                                        row.child(
+                                            div()
+                                                .flex_none()
+                                                .w(crate::islands::toolbar::icon_size()),
+                                        )
+                                    })
                                     .when_some(icon, |this, icon_name| {
                                         this.child(
                                             Icon::new(icon_name)
@@ -1868,6 +1911,7 @@ impl ContextMenu {
         ix: usize,
         entry: &ContextMenuEntry,
         is_active_descendant: bool,
+        icon_column: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -1913,68 +1957,86 @@ impl ContextMenu {
             Color::Default
         };
 
-        let label_element = if let Some(custom_path) = custom_icon_path {
-            h_flex()
-                .gap(popup::ICON_LABEL_GAP)
-                .when(
-                    *icon_position == IconPosition::Start && toggle.is_none(),
-                    |flex| {
+        let label_element =
+            if let Some(custom_path) = custom_icon_path {
+                h_flex()
+                    .gap(popup::ICON_LABEL_GAP)
+                    .when(
+                        *icon_position == IconPosition::Start && toggle.is_none(),
+                        |flex| {
+                            flex.child(
+                                Icon::from_path(custom_path.clone())
+                                    .size(*icon_size)
+                                    .color(icon_color),
+                            )
+                        },
+                    )
+                    .child(Label::new(label.clone()).color(label_color).truncate())
+                    .when(*icon_position == IconPosition::End, |flex| {
                         flex.child(
                             Icon::from_path(custom_path.clone())
                                 .size(*icon_size)
                                 .color(icon_color),
                         )
-                    },
-                )
-                .child(Label::new(label.clone()).color(label_color).truncate())
-                .when(*icon_position == IconPosition::End, |flex| {
-                    flex.child(
-                        Icon::from_path(custom_path.clone())
-                            .size(*icon_size)
-                            .color(icon_color),
+                    })
+                    .into_any_element()
+            } else if let Some(custom_icon_svg) = custom_icon_svg {
+                h_flex()
+                    .gap(popup::ICON_LABEL_GAP)
+                    .when(
+                        *icon_position == IconPosition::Start && toggle.is_none(),
+                        |flex| {
+                            flex.child(
+                                Icon::from_external_svg(custom_icon_svg.clone())
+                                    .size(*icon_size)
+                                    .color(icon_color),
+                            )
+                        },
                     )
-                })
-                .into_any_element()
-        } else if let Some(custom_icon_svg) = custom_icon_svg {
-            h_flex()
-                .gap(popup::ICON_LABEL_GAP)
-                .when(
-                    *icon_position == IconPosition::Start && toggle.is_none(),
-                    |flex| {
+                    .child(Label::new(label.clone()).color(label_color).truncate())
+                    .when(*icon_position == IconPosition::End, |flex| {
                         flex.child(
                             Icon::from_external_svg(custom_icon_svg.clone())
                                 .size(*icon_size)
                                 .color(icon_color),
                         )
-                    },
-                )
-                .child(Label::new(label.clone()).color(label_color).truncate())
-                .when(*icon_position == IconPosition::End, |flex| {
-                    flex.child(
-                        Icon::from_external_svg(custom_icon_svg.clone())
-                            .size(*icon_size)
-                            .color(icon_color),
+                    })
+                    .into_any_element()
+            } else if let Some(icon_name) = icon {
+                h_flex()
+                    .gap(popup::ICON_LABEL_GAP)
+                    .when(
+                        *icon_position == IconPosition::Start && toggle.is_none(),
+                        |flex| flex.child(Icon::new(*icon_name).size(*icon_size).color(icon_color)),
                     )
-                })
-                .into_any_element()
-        } else if let Some(icon_name) = icon {
-            h_flex()
-                .gap(popup::ICON_LABEL_GAP)
-                .when(
-                    *icon_position == IconPosition::Start && toggle.is_none(),
-                    |flex| flex.child(Icon::new(*icon_name).size(*icon_size).color(icon_color)),
-                )
-                .child(Label::new(label.clone()).color(label_color).truncate())
-                .when(*icon_position == IconPosition::End, |flex| {
-                    flex.child(Icon::new(*icon_name).size(*icon_size).color(icon_color))
-                })
-                .into_any_element()
-        } else {
-            Label::new(label.clone())
-                .color(label_color)
-                .truncate()
-                .into_any_element()
-        };
+                    .child(Label::new(label.clone()).color(label_color).truncate())
+                    .when(*icon_position == IconPosition::End, |flex| {
+                        flex.child(Icon::new(*icon_name).size(*icon_size).color(icon_color))
+                    })
+                    .into_any_element()
+            } else if icon_column && toggle.is_none() {
+                let size = crate::islands::toolbar::icon_size();
+                h_flex()
+                    .gap(popup::ICON_LABEL_GAP)
+                    .child(div().flex_none().w(size).when_some(
+                        entry.inferred_icon(),
+                        |slot, icon| {
+                            let color = if *disabled {
+                                entry.disabled_icon_color.unwrap_or(Color::Disabled)
+                            } else {
+                                icon_color
+                            };
+                            slot.child(Icon::new(icon).size(IconSize::Custom(size)).color(color))
+                        },
+                    ))
+                    .child(Label::new(label.clone()).color(label_color).truncate())
+                    .into_any_element()
+            } else {
+                Label::new(label.clone())
+                    .color(label_color)
+                    .truncate()
+                    .into_any_element()
+            };
 
         let item_bounds = self.item_bounds.clone();
 
@@ -2303,6 +2365,8 @@ impl Render for ContextMenu {
 
         let render_menu = |cx: &mut Context<Self>, window: &mut Window| {
             let bounds_cell = self.main_menu_observed_bounds.clone();
+            let icon_column = crate::islands::toolbar::compact_islands(cx)
+                && self.items.iter().any(|item| matches!(item, ContextMenuItem::Entry(entry) if entry.inferred_icon().is_some()));
             let menu_bounds_measure = canvas(
                 {
                     move |bounds, _window, _cx| {
@@ -2402,14 +2466,9 @@ impl Render for ContextMenu {
                             }
                             el
                         })
-                        .child(
-                            List::new().children(
-                                self.items
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(ix, item)| self.render_menu_item(ix, item, window, cx)),
-                            ),
-                        ),
+                        .child(List::new().children(self.items.iter().enumerate().map(
+                            |(ix, item)| self.render_menu_item(ix, item, icon_column, window, cx),
+                        ))),
                 )
         };
 
@@ -2487,6 +2546,18 @@ mod tests {
     use super::*;
 
     gpui::actions!(context_menu_test, [PreviewEntry]);
+
+    #[test]
+    fn islands_menu_icons_follow_actions_without_guessing_from_labels() {
+        assert_eq!(
+            islands_action_icon("project_panel::Paste"),
+            Some(IconName::IslandsPaste)
+        );
+        assert_eq!(islands_action_icon("editor::Cut"), Some(IconName::Scissors));
+        assert_eq!(islands_action_icon("extension::Cut"), None);
+        assert_eq!(islands_action_icon("workspace::CopyPath"), None);
+        assert_eq!(ContextMenuEntry::new("Copy").inferred_icon(), None);
+    }
 
     #[test]
     fn disabled_menu_icon_color_is_opt_in() {

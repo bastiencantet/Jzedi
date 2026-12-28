@@ -10,7 +10,7 @@ Ouvrir **Settings → Plugins → Open Marketplace** ou **Tools → Plugin Marke
 
 Pour les autres plugins gratuits, **Install** télécharge la dernière version stable publiée depuis JetBrains et vérifie sa taille, dans la limite de 32 Mio. Jzedi tente de convertir les thèmes statiques puis de reconnaître les actions. Une extension sans thème ou action reconnus est refusée. Les plugins sous licence renvoient à leur fiche officielle. La présence d’un paquet dans le catalogue ne garantit pas sa compatibilité.
 
-L’installation ne démarre pas Java. Pour une action expérimentale, **Run…** ouvre la liste des actions détectées. Seuls les projets locaux de confiance peuvent lancer Java après confirmation. Le plugin reçoit le texte du fichier actif et s’exécute sans bac à sable avec les droits du compte. Utiliser uniquement des plugins de confiance.
+L’installation ne démarre pas Java. Pour une action expérimentale, **Run…** ouvre la liste des actions détectées. Seuls les projets locaux de confiance peuvent lancer Java. L’accord est demandé une fois, à l’installation. Le plugin reçoit le texte du fichier actif et s’exécute sans bac à sable avec les droits du compte. Utiliser uniquement des plugins de confiance.
 
 - **String Manipulation** — sélectionner du texte puis choisir **Run** et une des neuf opérations natives. Le ZIP reste dans le dossier de données de Jzedi. Ces neuf commandes ne démarrent pas Java.
 - **One Dark, Gruvbox, Material Theme UI et Dark Purple** — seules les couleurs statiques sont installées. **Choose Theme** ouvre le sélecteur global. Chercher le nom de la variante souhaitée.
@@ -23,7 +23,7 @@ Ouvrir un fichier TypeScript et choisir **Tools → Preview IntelliJ File Outlin
 Ouvrir un fichier et sélectionner du texte. Choisir **Settings → Plugins → Choose Plugin…** ou **Tools → Run IntelliJ Action…** et sélectionner le ZIP original ou un JAR autonome (32 Mio maximum). Pour les ZIP, Jzedi lit jusqu’à 128 bibliothèques dans lib, pour un total de 64 Mio décompressés et un descripteur META-INF/plugin.xml unique. La sélection du paquet est à refaire à chaque invocation.
 
 - **Native** exécute une commande Rust sans JVM. Avec [String Manipulation 9.16.0](https://plugins.jetbrains.com/plugin/2162-stringmanipulation/versions/stable/820000), sélectionner un identifiant, chercher « native snake » puis valider. Annuler avec ⌘Z. Les neuf correspondances utilisent les conventions de conversion de Jzedi qui peuvent différer de celles du plugin.
-- **Java · Experimental** indique une déclaration détectée, sans garantie de compatibilité. Java est bloqué dans les projets restreints et distants. Dans un projet local de confiance, confirmer seulement si le code est fiable. Il s’exécute avec les droits du compte, sans bac à sable, et reçoit les modifications non enregistrées. Les limites de mémoire et de durée ne protègent pas des actions malveillantes.
+- **Java · Experimental** indique une déclaration détectée, sans garantie de compatibilité. Java est bloqué dans les projets restreints et distants. Dans un projet local de confiance, installer seulement si le code est fiable. Il s’exécute avec les droits du compte, sans bac à sable, et reçoit les modifications non enregistrées. Les limites de mémoire et de durée ne protègent pas des actions malveillantes.
 
 ## Périmètre
 
