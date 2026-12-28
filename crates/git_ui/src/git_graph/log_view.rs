@@ -102,6 +102,13 @@ impl Filters {
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_COMMON_DIR")
             .env("GIT_OPTIONAL_LOCKS", "0")
+            .args([
+                "--no-pager",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "log.showSignature=false",
+            ])
             .args(self.arguments(&source, order))
             .kill_on_drop(true)
             .output()
@@ -292,7 +299,7 @@ impl GitGraph {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let selected = matches!(&self.log_source,LogSource::Branch(branch) if branch==&reference);
-        let colors = cx.theme().colors();
+        let colors = cx.theme().colors().clone();
         h_flex()
             .id(SharedString::from(format!("branch-{}", reference)))
             .w_full()
@@ -365,7 +372,7 @@ impl GitGraph {
         let Some(repository) = self.get_repository(cx) else {
             return Empty.into_any_element();
         };
-        let repo = repository.read(cx);
+        let repo = repository.read(cx).snapshot();
         let query = view.branch_search.read(cx).text(cx).to_lowercase();
         let mut rows = Vec::new();
         if query.is_empty() || "head".contains(&query) {
@@ -469,7 +476,7 @@ impl GitGraph {
     }
 
     fn branch_pane(&self, view: &LogView, cx: &mut Context<Self>) -> AnyElement {
-        let colors = cx.theme().colors();
+        let colors = cx.theme().colors().clone();
         h_flex()
             .h_full()
             .flex_none()
@@ -488,7 +495,7 @@ impl GitGraph {
                     .border_color(colors.border_variant)
                     .child(
                         IconButton::new("log-hide-branches", IconName::ChevronLeft)
-                            .tooltip(|_, cx| Tooltip::text("Hide Git Branches", cx))
+                            .tooltip(Tooltip::text("Hide Git Branches"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(view) = &mut this.dock {
                                     view.branches_visible = false;
@@ -499,21 +506,21 @@ impl GitGraph {
                     .child(Divider::horizontal())
                     .child(
                         IconButton::new("log-manage-branches", IconName::Plus)
-                            .tooltip(|_, cx| Tooltip::text("Create or Switch Branch", cx))
+                            .tooltip(Tooltip::text("Create or Switch Branch"))
                             .on_click(|_, window, cx| {
                                 window.dispatch_action(Box::new(zed_actions::git::Branch), cx)
                             }),
                     )
                     .child(
                         IconButton::new("log-fetch", IconName::ArrowDown)
-                            .tooltip(|_, cx| Tooltip::text("Fetch", cx))
+                            .tooltip(Tooltip::text("Fetch"))
                             .on_click(|_, window, cx| {
-                                window.dispatch_action(Box::new(zed_actions::git::Fetch), cx)
+                                window.dispatch_action(Box::new(git::Fetch), cx)
                             }),
                     )
                     .child(
                         IconButton::new("log-find-branch", IconName::MagnifyingGlass)
-                            .tooltip(|_, cx| Tooltip::text("Find Branch or Tag", cx))
+                            .tooltip(Tooltip::text("Find Branch or Tag"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if let Some(view) = &this.dock {
                                     view.branch_search.focus_handle(cx).focus(window, cx)
@@ -522,14 +529,14 @@ impl GitGraph {
                     )
                     .child(
                         IconButton::new("log-head", IconName::Crosshair)
-                            .tooltip(|_, cx| Tooltip::text("Go to HEAD", cx))
+                            .tooltip(Tooltip::text("Go to HEAD"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.filter_branch(Some("HEAD".into()), cx)
                             })),
                     )
                     .child(
                         IconButton::new("log-all", IconName::ListTree)
-                            .tooltip(|_, cx| Tooltip::text("Show All Branches", cx))
+                            .tooltip(Tooltip::text("Show All Branches"))
                             .on_click(cx.listener(|this, _, _, cx| this.filter_branch(None, cx))),
                     ),
             )
@@ -576,13 +583,15 @@ impl GitGraph {
             .overflow_hidden()
             .border_t_1()
             .border_color(cx.theme().colors().border_variant)
-            .on_drag_move::<BranchDivider>(cx.listener(|this, event, _, cx| {
-                if let Some(view) = &mut this.dock {
-                    view.branch_width =
-                        (event.event.position.x - event.bounds.left()).clamp(px(140.), px(600.));
-                    cx.notify();
-                }
-            }))
+            .on_drag_move::<BranchDivider>(cx.listener(
+                |this, event: &DragMoveEvent<BranchDivider>, _, cx| {
+                    if let Some(view) = &mut this.dock {
+                        view.branch_width = (event.event.position.x - event.bounds.left())
+                            .clamp(px(140.), px(600.));
+                        cx.notify();
+                    }
+                },
+            ))
             .when(view.branches_visible, |layout| {
                 layout.child(self.branch_pane(view, cx)).child(
                     div()
@@ -619,7 +628,7 @@ impl GitGraph {
         let Some(view) = &self.dock else {
             return Empty.into_any_element();
         };
-        let colors = cx.theme().colors();
+        let colors = cx.theme().colors().clone();
         let branch = match &self.log_source {
             LogSource::Branch(name) => name
                 .strip_prefix("refs/heads/")
@@ -642,7 +651,7 @@ impl GitGraph {
                     .when(!view.branches_visible, |bar| {
                         bar.child(
                             IconButton::new("log-show-branches", IconName::ChevronRight)
-                                .tooltip(|_, cx| Tooltip::text("Show Git Branches", cx))
+                                .tooltip(Tooltip::text("Show Git Branches"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     if let Some(view) = &mut this.dock {
                                         view.branches_visible = true;
@@ -677,7 +686,7 @@ impl GitGraph {
                             .child(
                                 IconButton::new("log-regex", IconName::Regex)
                                     .toggle_state(view.regex)
-                                    .tooltip(|_, cx| Tooltip::text("Regular Expression", cx))
+                                    .tooltip(Tooltip::text("Regular Expression"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if let Some(view) = &mut this.dock {
                                             view.regex = !view.regex;
@@ -688,7 +697,7 @@ impl GitGraph {
                             .child(
                                 IconButton::new("log-case", IconName::CaseSensitive)
                                     .toggle_state(self.search_state.case_sensitive)
-                                    .tooltip(|_, cx| Tooltip::text("Match Case", cx))
+                                    .tooltip(Tooltip::text("Match Case"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.search_state.case_sensitive =
                                             !this.search_state.case_sensitive;
@@ -745,7 +754,7 @@ impl GitGraph {
                     ))
                     .child(
                         IconButton::new("log-refresh", IconName::RotateCw)
-                            .tooltip(|_, cx| Tooltip::text("Refresh", cx))
+                            .tooltip(Tooltip::text("Refresh"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(repo) = this.get_repository(cx) {
                                     repo.update(cx, |repo, cx| repo.refresh_local_status(cx));
@@ -755,7 +764,7 @@ impl GitGraph {
                     )
                     .child(
                         IconButton::new("log-columns", IconName::Eye)
-                            .tooltip(|_, cx| Tooltip::text("View Options", cx))
+                            .tooltip(Tooltip::text("View Options"))
                             .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
                                 this.deploy_header_context_menu(event.position(), window, cx)
                             })),
@@ -763,7 +772,7 @@ impl GitGraph {
                     .when(view.custom, |bar| {
                         bar.child(
                             IconButton::new("log-reset", IconName::XCircle)
-                                .tooltip(|_, cx| Tooltip::text("Clear Filters", cx))
+                                .tooltip(Tooltip::text("Clear Filters"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     if let Some(view) = &mut this.dock {
                                         for field in
@@ -822,7 +831,7 @@ impl GitGraph {
             return Empty.into_any_element();
         };
         let short = sha.chars().take(8).collect::<String>();
-        let colors = cx.theme().colors();
+        let colors = cx.theme().colors().clone();
         let ratio = self.commit_details_split_state.read(cx).right_ratio();
         v_flex()
             .h_full()
@@ -831,14 +840,16 @@ impl GitGraph {
             .w(relative(ratio))
             .flex_none()
             .overflow_hidden()
-            .on_drag_move::<DetailDivider>(cx.listener(|this, event, _, cx| {
-                if let Some(view) = &mut this.dock {
-                    view.files_ratio = ((event.event.position.y - event.bounds.top())
-                        / event.bounds.size.height.max(px(1.)))
-                    .clamp(0.2, 0.85);
-                    cx.notify();
-                }
-            }))
+            .on_drag_move::<DetailDivider>(cx.listener(
+                |this, event: &DragMoveEvent<DetailDivider>, _, cx| {
+                    if let Some(view) = &mut this.dock {
+                        view.files_ratio = ((event.event.position.y - event.bounds.top())
+                            / event.bounds.size.height.max(px(1.)))
+                        .clamp(0.2, 0.85);
+                        cx.notify();
+                    }
+                },
+            ))
             .child(
                 v_flex()
                     .w_full()
@@ -855,7 +866,7 @@ impl GitGraph {
                             .gap_1()
                             .child(
                                 IconButton::new("log-diff", IconName::FileDiff)
-                                    .tooltip(|_, cx| Tooltip::text("Show Diff", cx))
+                                    .tooltip(Tooltip::text("Show Diff"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_selected_commit_view(window, cx)
                                     })),
@@ -908,7 +919,7 @@ impl GitGraph {
                                     .id("log-copy-sha")
                                     .cursor_pointer()
                                     .child(Label::new(short).color(Color::Accent))
-                                    .tooltip(|_, cx| Tooltip::text("Copy Commit Hash", cx))
+                                    .tooltip(Tooltip::text("Copy Commit Hash"))
                                     .on_click(move |_, _, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             sha.to_string(),
