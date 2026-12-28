@@ -1571,13 +1571,17 @@ impl Render for PanelButtons {
                     | (DockPosition::Bottom, "PluginToolWindow") => 0,
                     (DockPosition::Left, "Outline Panel")
                     | (DockPosition::Bottom, "TerminalPanel") => 1,
-                    (DockPosition::Bottom, "GitLogPanel") => 3,
                     // The right dock is rendered in reverse order.
                     (DockPosition::Right, "Notifications") => 4,
                     (DockPosition::Right, "AgentPanel") => 3,
                     _ => 2,
                 }
             });
+        }
+        // The bottom dock shares the left rail. Keep Git below every other
+        // tool window even when a plugin registers after workspace restoration.
+        if dock_position == DockPosition::Bottom {
+            entries.sort_by_key(|(_, entry)| entry.panel.persistent_name() == "GitLogPanel");
         }
         let mut buttons: Vec<_> = entries
             .into_iter()

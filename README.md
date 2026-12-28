@@ -7,11 +7,17 @@ Jzedi uses [PotPourri](https://github.com/bastiencantet/PotPourri) for IntelliJ 
 
 Jzedi is a macOS development fork of Zed with IntelliJ-style tool window strips, native run and debug controls, and the light and dark Islands palettes from IntelliJ Community. The original Jzedi palettes remain available in the theme picker. The editor uses Zed's extension host and catalog. New installations store preferences in `~/.config/jzedi`. On macOS, existing Atelier settings and application data are reused when the corresponding Jzedi directory is absent.
 
-[Download Jzedi 0.1.32 (build 66) for Apple Silicon](https://github.com/bastiencantet/Jzedi/releases/download/v0.1.32/Jzedi-macOS-arm64-0.1.32.zip) · [Release notes](https://github.com/bastiencantet/Jzedi/releases/tag/v0.1.32)
+[Download Jzedi 0.1.33 (build 67) for Apple Silicon](https://github.com/bastiencantet/Jzedi/releases/download/v0.1.33/Jzedi-macOS-arm64-0.1.33.zip) · [Release notes](https://github.com/bastiencantet/Jzedi/releases/tag/v0.1.33)
 
 This development build is ad-hoc signed and has not been notarized by Apple. Jzedi is an independent fork of [Zed](https://github.com/zed-industries/zed) and is unaffiliated with JetBrains. It uses selected IntelliJ Community assets. See the license notices under `assets/`.
 
-![Jzedi 0.1.7 Changes and split diff on macOS](https://github.com/bastiencantet/Jzedi/releases/download/v0.1.7/Jzedi-0.1.7-Changes.jpg)
+## Git Log and Changes
+
+Open **Git → Show Git Log** with the branch icon at the bottom of the left tool window strip. With the JetBrains keymap, use **⌘9** for history and **⌘0** for Commit. Both can stay open while you edit. Select a commit to inspect its changed files. Advanced operations and filters require a trusted local repository.
+
+![Jzedi 0.1.33 on macOS with Git Log, branches and changed files](https://github.com/bastiencantet/Jzedi/releases/download/v0.1.33/Jzedi-0.1.33-Git-Log.png)
+
+![Jzedi 0.1.33 in Islands Light with a split diff](https://github.com/bastiencantet/Jzedi/releases/download/v0.1.33/Jzedi-0.1.33-Diff.png)
 
 Use **Tools → Import IDE Profile…** to import selected editor preferences on an existing installation. New installations offer this automatically when supported profiles are detected.
 
