@@ -950,6 +950,7 @@ struct CommitLineKey {
 }
 
 struct GraphData {
+    tags: std::collections::BTreeSet<SharedString>,
     lane_states: SmallVec<[LaneState; 8]>,
     lane_colors: HashMap<ActiveLaneIdx, BranchColor>,
     parent_to_lanes: HashMap<Oid, SmallVec<[usize; 1]>>,
@@ -965,6 +966,7 @@ struct GraphData {
 impl GraphData {
     fn new() -> Self {
         GraphData {
+            tags: Default::default(),
             lane_states: SmallVec::default(),
             lane_colors: HashMap::default(),
             parent_to_lanes: HashMap::default(),
@@ -979,6 +981,7 @@ impl GraphData {
     }
 
     fn clear(&mut self) {
+        self.tags.clear();
         self.lane_states.clear();
         self.lane_colors.clear();
         self.parent_to_lanes.clear();
@@ -1014,6 +1017,11 @@ impl GraphData {
         self.lines.reserve(commits.len() / 2);
 
         for commit in commits.iter() {
+            for name in &commit.ref_names {
+                if let Some(tag) = name.strip_prefix("tag: ") {
+                    self.tags.insert(tag.to_string().into());
+                }
+            }
             let commit_row = self.commits.len();
 
             let commit_lane = self
@@ -1843,7 +1851,25 @@ impl GitGraph {
         commit_idx: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let chip = self.render_chip(name, accent_color, is_head);
+        let chip = if self.dock.is_some() {
+            let label = Self::ref_name_from_decoration(name).unwrap_or_else(|| name.clone());
+            h_flex()
+                .id(SharedString::from(format!("ref-{commit_idx}-{name}")))
+                .gap_1()
+                .max_w(rems(7.))
+                .overflow_hidden()
+                .tooltip(Tooltip::text(name.clone()))
+                .child(div().size(px(8.)).rounded_sm().flex_none().bg(if is_head {
+                    cx.theme().colors().text_accent
+                } else {
+                    accent_color
+                }))
+                .child(Label::new(label).size(LabelSize::Small).truncate())
+                .into_any_element()
+        } else {
+            self.render_chip(name, accent_color, is_head)
+                .into_any_element()
+        };
         let Some(ref_name) = Self::ref_name_from_decoration(name) else {
             return chip.into_any_element();
         };
@@ -1926,7 +1952,11 @@ impl GitGraph {
                 if let CommitDataState::Loaded(ref data) = data {
                     subject = data.subject.clone();
                     author_name = data.author_name.clone();
-                    formatted_time = format_timestamp(data.commit_timestamp);
+                    formatted_time = if self.dock.is_some() {
+                        log_view::log_time(data.commit_timestamp)
+                    } else {
+                        format_timestamp(data.commit_timestamp)
+                    };
                 } else {
                     subject = "Loading…".into();
                     author_name = "".into();
@@ -1990,8 +2020,12 @@ impl GitGraph {
                                 .gap_2()
                                 .overflow_hidden()
                                 .children((!commit.data.ref_names.is_empty()).then(|| {
-                                    h_flex().gap_1().children(commit.data.ref_names.iter().map(
-                                        |name| {
+                                    h_flex()
+                                        .gap_1()
+                                        .when(self.dock.is_some(), |row| {
+                                            row.max_w(relative(0.35)).overflow_hidden()
+                                        })
+                                        .children(commit.data.ref_names.iter().map(|name| {
                                             let is_head =
                                                 Self::is_head_ref(name.as_ref(), &head_branch_name);
                                             self.render_ref_chip(
@@ -2001,8 +2035,7 @@ impl GitGraph {
                                                 idx,
                                                 cx,
                                             )
-                                        },
-                                    ))
+                                        }))
                                 }))
                                 .child(subject_label),
                         )
@@ -2035,6 +2068,16 @@ impl GitGraph {
     }
 
     fn cancel(&mut self, _: &Cancel, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(view) = &mut self.dock {
+            view.expanded = None;
+            self.table_interaction_state
+                .read(cx)
+                .focus_handle
+                .clone()
+                .focus(_window, cx);
+            cx.notify();
+            return;
+        }
         self.clear_commit_selection();
         cx.emit(ItemEvent::Edit);
         cx.notify();
@@ -3056,7 +3099,7 @@ impl GitGraph {
             })
             .vertical_scrollbar_for(&self.changed_files_scroll_handle, window, cx);
         if self.dock.is_some() {
-            let timestamp = commit_timestamp.map(format_timestamp).unwrap_or_default();
+            let timestamp = commit_timestamp.map(log_view::log_time).unwrap_or_default();
             let refs = ref_names
                 .iter()
                 .map(|name| name.as_ref())

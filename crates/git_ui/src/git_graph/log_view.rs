@@ -4,7 +4,8 @@ use std::collections::BTreeSet;
 pub(super) struct LogView {
     branch_search: Entity<Editor>,
     fields: [Entity<Editor>; 3],
-    expanded: Option<usize>,
+    pub(super) expanded: Option<usize>,
+    favorites: BTreeSet<SharedString>,
     collapsed: BTreeSet<String>,
     branches_visible: bool,
     branch_width: Pixels,
@@ -150,6 +151,22 @@ impl Filters {
     }
 }
 
+pub(super) fn log_time(timestamp: i64) -> String {
+    OffsetDateTime::from_unix_timestamp(timestamp)
+        .map(|time| {
+            let time = time.to_offset(UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC));
+            format!(
+                "{:02}/{:02}/{}, {:02}:{:02}",
+                time.month() as u8,
+                time.day(),
+                time.year(),
+                time.hour(),
+                time.minute()
+            )
+        })
+        .unwrap_or_default()
+}
+
 struct BranchDivider;
 struct DetailDivider;
 
@@ -202,6 +219,7 @@ impl GitGraph {
             branch_search,
             fields,
             expanded: None,
+            favorites: BTreeSet::new(),
             collapsed: BTreeSet::new(),
             branches_visible: true,
             branch_width: px(242.),
@@ -244,6 +262,7 @@ impl GitGraph {
         if !view.custom {
             return;
         }
+        self.graph_data.clear();
         let Some(repo) = repository else { return };
         if !repo.read(cx).is_trusted() {
             view.error = Some("Advanced filters require a trusted local repository.".into());
@@ -424,37 +443,43 @@ impl GitGraph {
                         continue;
                     }
                 }
+                let mut branches = branches.clone();
+                branches.sort_by_key(|(_, branch)| {
+                    (!branch.is_head, !view.favorites.contains(&branch.ref_name))
+                });
                 for (name, branch) in branches {
+                    let pinned = view.favorites.contains(&branch.ref_name);
                     rows.push(self.branch_row(
                         name.to_string(),
                         branch.ref_name.clone(),
                         if remote { 2 } else { 1 },
-                        if branch.is_head {
+                        if pinned {
                             IconName::StarFilled
+                        } else if branch.is_head {
+                            IconName::GitCommit
                         } else {
                             IconName::GitBranch
                         },
-                        branch.is_head,
+                        branch.is_head || pinned,
                         cx,
                     ));
                 }
             }
         }
-        let mut tags = BTreeSet::new();
+        let mut tags = Vec::new();
         if expanded("Tags") {
-            for entry in &self.graph_data.commits {
-                for tag in entry.data.tag_names() {
-                    if tag.to_lowercase().contains(&query) {
-                        tags.insert(tag);
-                    }
-                }
-            }
+            tags.extend(
+                self.graph_data
+                    .tags
+                    .iter()
+                    .filter(|tag| query.is_empty() || tag.to_lowercase().contains(&query)),
+            );
         }
         if !tags.is_empty() || !expanded("Tags") {
             rows.push(self.branch_group("Tags".into(), 0, "Tags".into(), expanded("Tags"), cx));
             for tag in tags {
                 rows.push(self.branch_row(
-                    tag.into(),
+                    tag.to_string(),
                     format!("refs/tags/{tag}").into(),
                     1,
                     IconName::GitCommit,
@@ -519,11 +544,37 @@ impl GitGraph {
                             }),
                     )
                     .child(
+                        ui::islands::toolbar::asset_button("log-compare","show_diff","jzedi_changes",false,cx)
+                            .tooltip(Tooltip::text("Compare with Current"))
+                            .on_click(cx.listener(|this,_,window,cx|{
+                                let LogSource::Branch(reference)=&this.log_source else{
+                                    window.dispatch_action(Box::new(crate::project_diff::CompareWithBranch),cx);
+                                    return;
+                                };
+                                let Some(repository)=this.get_repository(cx) else{return};
+                                this.workspace.update(cx,|workspace,cx|{
+                                    crate::branch_diff::BranchDiff::deploy_branch_diff_with_base_ref(workspace,workspace.project().clone(),repository,reference.clone(),None,window,cx);
+                                }).log_err();
+                            })),
+                    )
+                    .child(
                         IconButton::new("log-find-branch", IconName::MagnifyingGlass)
                             .tooltip(Tooltip::text("Find Branch or Tag"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if let Some(view) = &this.dock {
                                     view.branch_search.focus_handle(cx).focus(window, cx)
+                                }
+                            })),
+                    )
+                    .child(
+                        IconButton::new("log-favorite", IconName::Star)
+                            .disabled(!matches!(&self.log_source,LogSource::Branch(name) if name.starts_with("refs/heads/") || name.starts_with("refs/remotes/")))
+                            .toggle_state(matches!(&self.log_source,LogSource::Branch(name) if view.favorites.contains(name)))
+                            .tooltip(Tooltip::text("Toggle Favorite Branch"))
+                            .on_click(cx.listener(|this,_,_,cx|{
+                                if let (LogSource::Branch(name),Some(view))=(&this.log_source,&mut this.dock){
+                                    if !view.favorites.remove(name){view.favorites.insert(name.clone());}
+                                    cx.notify();
                                 }
                             })),
                     )
@@ -753,14 +804,20 @@ impl GitGraph {
                         },
                     ))
                     .child(
-                        IconButton::new("log-refresh", IconName::RotateCw)
-                            .tooltip(Tooltip::text("Refresh"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(repo) = this.get_repository(cx) {
-                                    repo.update(cx, |repo, cx| repo.refresh_local_status(cx));
-                                }
-                                this.invalidate_state(cx);
-                            })),
+                        ui::islands::toolbar::asset_button(
+                            "log-refresh",
+                            "refresh",
+                            "jzedi_changes",
+                            false,
+                            cx,
+                        )
+                        .tooltip(Tooltip::text("Refresh"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(repo) = this.get_repository(cx) {
+                                repo.update(cx, |repo, cx| repo.refresh_local_status(cx));
+                            }
+                            this.invalidate_state(cx);
+                        })),
                     )
                     .child(
                         IconButton::new("log-columns", IconName::Eye)
@@ -865,13 +922,71 @@ impl GitGraph {
                             .px_1()
                             .gap_1()
                             .child(
-                                IconButton::new("log-diff", IconName::FileDiff)
-                                    .tooltip(Tooltip::text("Show Diff"))
-                                    .on_click(cx.listener(|this, _, window, cx| {
+                                ui::islands::toolbar::asset_button(
+                                    "log-diff",
+                                    "show_diff",
+                                    "jzedi_changes",
+                                    false,
+                                    cx,
+                                )
+                                .tooltip(Tooltip::text("Show Diff"))
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
                                         this.open_selected_commit_view(window, cx)
-                                    })),
+                                    },
+                                )),
                             )
                             .child(toggle)
+                            .child(
+                                ui::islands::toolbar::asset_button(
+                                    "log-expand",
+                                    "expand_all",
+                                    "jzedi_changes",
+                                    !self.changed_files_view_mode.is_tree(),
+                                    cx,
+                                )
+                                .tooltip(Tooltip::text("Expand All"))
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.changed_files_expanded_dirs.clear();
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                ui::islands::toolbar::asset_button(
+                                    "log-collapse",
+                                    "collapse_all",
+                                    "jzedi_changes",
+                                    !self.changed_files_view_mode.is_tree(),
+                                    cx,
+                                )
+                                .tooltip(Tooltip::text("Collapse All"))
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        if let Some(diff) = &this.selected_commit_diff {
+                                            let files = diff
+                                                .files
+                                                .iter()
+                                                .map(|file| {
+                                                    ChangedFileEntry::from_commit_file(file, cx)
+                                                })
+                                                .collect();
+                                            for entry in build_changed_file_tree_entries(
+                                                files,
+                                                &HashMap::default(),
+                                            ) {
+                                                if let ChangedFileTreeEntry::Directory(dir) = entry
+                                                {
+                                                    this.changed_files_expanded_dirs
+                                                        .insert(dir.path, false);
+                                                }
+                                            }
+                                            cx.notify();
+                                        }
+                                    },
+                                )),
+                            )
                             .child(
                                 Label::new(format!(
                                     "{count} {}",
@@ -926,9 +1041,13 @@ impl GitGraph {
                                         ))
                                     }),
                             )
-                            .child(Label::new(author))
+                            .child(Label::new(author).size(LabelSize::Small))
                             .when(!email.is_empty(), |row| {
-                                row.child(Label::new(format!("<{email}>")).color(Color::Accent))
+                                row.child(
+                                    Label::new(format!("<{email}>"))
+                                        .size(LabelSize::Small)
+                                        .color(Color::Accent),
+                                )
                             }),
                     )
                     .child(
@@ -941,5 +1060,129 @@ impl GitGraph {
                     }),
             )
             .into_any_element()
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_log_filters_on_real_repository() -> anyhow::Result<()> {
+        let tree = util::test::TempTree::new(serde_json::json!({"src":{"a b.ts":"a"},"notes":"b"}));
+        let git = |args: &[&str]| -> anyhow::Result<String> {
+            let result = util::command::new_std_command("git")
+                .current_dir(tree.path())
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .env(
+                    "GIT_CONFIG_GLOBAL",
+                    if cfg!(windows) { "NUL" } else { "/dev/null" },
+                )
+                .env("GIT_AUTHOR_DATE", "2024-01-03T11:00:00Z")
+                .env("GIT_COMMITTER_DATE", "2024-01-03T11:00:00Z")
+                .args([
+                    "-c",
+                    "user.name=Ada",
+                    "-c",
+                    "user.email=ada@example.invalid",
+                    "-c",
+                    "commit.gpgSign=false",
+                ])
+                .args(args)
+                .output()?;
+            anyhow::ensure!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            Ok(String::from_utf8(result.stdout)?.trim().to_owned())
+        };
+        git(&["init", "--template=", "-b", "main"])?;
+        git(&["add", "src"])?;
+        git(&["commit", "-m", "Fix checkout"])?;
+        let first = git(&["rev-parse", "HEAD"])?;
+        git(&["branch", "topic"])?;
+        git(&["add", "notes"])?;
+        git(&[
+            "commit",
+            "-m",
+            "Notes",
+            "--author=Bob <bob@example.invalid>",
+        ])?;
+        let run = |filters: Filters, source| {
+            futures_lite::future::block_on(filters.run(
+                tree.path().into(),
+                source,
+                LogOrder::default(),
+            ))
+        };
+        let filters = Filters {
+            text: "fix".into(),
+            author: "ada".into(),
+            date: "2024-01-01..2024-01-04".into(),
+            path: "src/a b.ts".into(),
+            ..Default::default()
+        };
+        let found = run(filters, LogSource::Branch("refs/heads/main".into()))?;
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].sha.to_string(), first);
+        let all = LogSource::All;
+        for filters in [
+            Filters {
+                author: "Bob".into(),
+                path: "src".into(),
+                ..Default::default()
+            },
+            Filters {
+                date: "2025-01-01".into(),
+                ..Default::default()
+            },
+            Filters {
+                path: "--all".into(),
+                ..Default::default()
+            },
+            Filters {
+                text: "fix".into(),
+                match_case: true,
+                ..Default::default()
+            },
+        ] {
+            assert!(run(filters, all.clone())?.is_empty());
+        }
+        assert!(
+            run(
+                Filters {
+                    text: "Notes".into(),
+                    ..Default::default()
+                },
+                LogSource::Branch("refs/heads/topic".into())
+            )?
+            .is_empty()
+        );
+        assert_eq!(
+            run(
+                Filters {
+                    text: first[..10].to_owned(),
+                    ..Default::default()
+                },
+                all.clone()
+            )?
+            .len(),
+            1
+        );
+        assert_eq!(
+            run(
+                Filters {
+                    text: "^F.x".into(),
+                    regex: true,
+                    ..Default::default()
+                },
+                all
+            )?
+            .len(),
+            1
+        );
+        Ok(())
     }
 }
