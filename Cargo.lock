@@ -22906,6 +22906,7 @@ dependencies = [
  "project_symbols",
  "prompt_store",
  "proto",
+ "quick-xml 0.38.3",
  "rayon",
  "recent_projects",
  "release_channel",

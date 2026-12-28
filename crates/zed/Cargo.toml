@@ -144,6 +144,7 @@ gpui_tokio.workspace = true
 image = { workspace = true, optional = true }
 spin = "0.10.0"
 itertools.workspace = true
+quick-xml.workspace = true
 rayon.workspace = true
 semver.workspace = true
 system_specs.workspace = true

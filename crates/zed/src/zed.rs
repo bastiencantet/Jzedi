@@ -2,6 +2,7 @@ mod app_menus;
 pub mod edit_prediction_registry;
 mod jzedi_menus;
 mod jzedi_modules;
+pub(crate) mod profile_import;
 #[cfg(all(target_os = "macos", debug_assertions, feature = "modules-qa"))]
 pub(crate) use jzedi_modules::preview_modules;
 #[cfg(target_os = "macos")]
@@ -918,10 +919,11 @@ async fn initialize_agent_panel(
 fn register_actions(
     app_state: Arc<AppState>,
     workspace: &mut Workspace,
-    _: &mut Window,
+    window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
     jzedi_modules::register(workspace, cx);
+    profile_import::register(workspace, window, cx);
     workspace
         .register_action(|_, _: &OpenDocs, _, cx| cx.open_url(DOCS_URL))
         .register_action(|_, _: &OpenStatusPage, _, cx| cx.open_url(STATUS_URL))

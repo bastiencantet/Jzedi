@@ -888,6 +888,9 @@ fn main() {
         #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-search-qa"))]
         qa_marketplace_preview::MarketplacePreviewRequest::arm(&args, cx).log_err();
 
+        if is_new_install {
+            zed::profile_import::offer_on_first_workspace(cx);
+        }
         initialize_workspace(app_state.clone(), cx);
 
         cx.activate(true);
