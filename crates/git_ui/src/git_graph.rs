@@ -1130,6 +1130,7 @@ impl GraphData {
     }
 }
 
+mod log_actions;
 mod log_panel;
 mod log_view;
 pub use log_panel::add_log_panel;
@@ -1421,6 +1422,7 @@ struct DetailPanelCommitMessage {
 
 pub struct GitGraph {
     dock: Option<log_view::LogView>,
+    log_actions: Option<log_actions::ActionBar>,
     focus_handle: FocusHandle,
     search_state: SearchState,
     graph_data: GraphData,
@@ -1646,6 +1648,7 @@ impl GitGraph {
 
         let mut this = GitGraph {
             dock: None,
+            log_actions: None,
             focus_handle,
             git_store,
             search_state: SearchState {
@@ -1970,7 +1973,11 @@ impl GitGraph {
                     author_name = "".into();
                 }
 
-                let accent_color = graph_accent_color(cx.theme(), commit.color_idx);
+                let accent_color = if self.dock.is_some() {
+                    log_view::lane_color(commit.color_idx)
+                } else {
+                    graph_accent_color(cx.theme(), commit.color_idx)
+                };
 
                 let is_selected = self.selected_entry_idx == Some(idx);
                 let is_matched = self.search_state.matches.contains(&commit.data.sha);
@@ -2076,6 +2083,7 @@ impl GitGraph {
     }
 
     fn cancel(&mut self, _: &Cancel, _window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_log_action();
         if let Some(view) = &mut self.dock {
             view.expanded = None;
             self.table_interaction_state
@@ -2616,6 +2624,11 @@ impl GitGraph {
                     .collect(),
             },
             CommitContextMenuSource::GitGraph,
+            (self.dock.is_some()
+                && self
+                    .get_repository(cx)
+                    .is_some_and(|repo| repo.read(cx).is_trusted()))
+            .then(|| cx.weak_entity()),
             ref_name,
             self.focus_handle.clone(),
             repository,
@@ -3422,6 +3435,7 @@ impl GitGraph {
 
         let mut lines: BTreeMap<usize, Vec<_>> = BTreeMap::new();
 
+        let docked = self.dock.is_some();
         let graph_canvas_bounds = self.graph_canvas_bounds.clone();
 
         gpui::canvas(
@@ -3447,7 +3461,11 @@ impl GitGraph {
                     }
 
                     for (row_idx, row) in rows.into_iter().enumerate() {
-                        let row_color = graph_accent_color(theme, row.color_idx);
+                        let row_color = if docked {
+                            log_view::lane_color(row.color_idx)
+                        } else {
+                            graph_accent_color(theme, row.color_idx)
+                        };
                         let row_y_center =
                             bounds.origin.y + row_idx as f32 * row_height + row_height / 2.0
                                 - vertical_scroll_offset;
@@ -3608,7 +3626,11 @@ impl GitGraph {
                     }
 
                     for (color_idx, builders) in lines {
-                        let line_color = graph_accent_color(theme, color_idx);
+                        let line_color = if docked {
+                            log_view::lane_color(color_idx)
+                        } else {
+                            graph_accent_color(theme, color_idx)
+                        };
 
                         for builder in builders {
                             if let Ok(path) = builder.build() {

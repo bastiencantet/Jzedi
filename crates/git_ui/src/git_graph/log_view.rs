@@ -99,19 +99,8 @@ impl Filters {
         source: LogSource,
         order: LogOrder,
     ) -> anyhow::Result<Vec<Arc<InitialGraphCommitData>>> {
-        let output = util::command::new_command("git")
-            .current_dir(directory.as_ref())
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_COMMON_DIR")
+        let output = log_actions::command(&directory)
             .env("GIT_OPTIONAL_LOCKS", "0")
-            .args([
-                "--no-pager",
-                "-c",
-                "core.fsmonitor=false",
-                "-c",
-                "log.showSignature=false",
-            ])
             .args(self.arguments(&source, order))
             .kill_on_drop(true)
             .output()
@@ -151,6 +140,18 @@ impl Filters {
         }
         Ok(commits)
     }
+}
+
+// WebStorm DefaultColorGenerator uses a fixed HSB saturation and brightness.
+pub(super) fn lane_color(index: usize) -> Hsla {
+    let seed = index as u32;
+    let channel = |step: u32, offset: u32| seed.wrapping_mul(step).wrapping_add(offset) % 100 + 70;
+    let hue = Hsla::from(gpui::rgb(
+        channel(200, 30) << 16 | channel(130, 50) << 8 | channel(90, 100),
+    ))
+    .h;
+    let lightness = 0.65 * (1. - 0.4 / 2.);
+    gpui::hsla(hue, (0.65 - lightness) / (1. - lightness), lightness, 1.)
 }
 
 pub(super) fn log_time(timestamp: i64) -> String {
@@ -235,6 +236,7 @@ impl GitGraph {
             .into_iter()
             .map(SharedString::from)
             .collect();
+        self.log_actions = Some(log_actions::ActionBar::new(window, cx));
         self.dock = Some(LogView {
             branch_search,
             fields,
@@ -372,6 +374,159 @@ impl GitGraph {
             .log_err();
     }
 
+    fn set_log_field(
+        &mut self,
+        index: usize,
+        value: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(view) = &mut self.dock {
+            view.expanded = None;
+            view.fields[index].update(cx, |field, cx| field.set_text(value, window, cx));
+            self.invalidate_state(cx);
+        }
+    }
+
+    fn filter_menu(
+        &mut self,
+        index: usize,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repository) = self.get_repository(cx) else {
+            return;
+        };
+        let repo = repository.read(cx);
+        let root = repo.work_directory_abs_path.clone();
+        let local = repo.is_trusted();
+        let graph = cx.weak_entity();
+        let menu = ContextMenu::build(window, cx, |mut menu, _, _| {
+            let clear = graph.clone();
+            menu = menu.entry(
+                ["All Users", "Any Date", "All Paths"][index],
+                None,
+                move |window, cx| {
+                    clear
+                        .update(cx, |this, cx| this.set_log_field(index, "", window, cx))
+                        .log_err();
+                },
+            );
+            let custom = graph.clone();
+            menu = menu
+                .entry(
+                    ["Enter Name or Email…", "Select Date Range…", "Edit Path…"][index],
+                    None,
+                    move |window, cx| {
+                        custom
+                            .update(cx, |this, cx| {
+                                if let Some(view) = &mut this.dock {
+                                    view.expanded = Some(index);
+                                    view.fields[index].focus_handle(cx).focus(window, cx);
+                                    cx.notify();
+                                }
+                            })
+                            .log_err();
+                    },
+                )
+                .separator();
+            if index == 1 {
+                for (title, value) in [
+                    ("Last Day", "yesterday midnight"),
+                    ("Last Week", "6 days ago midnight"),
+                    ("Last Month", "1 month ago"),
+                ] {
+                    let graph = graph.clone();
+                    menu = menu.entry(title, None, move |window, cx| {
+                        graph
+                            .update(cx, |this, cx| this.set_log_field(index, value, window, cx))
+                            .log_err();
+                    });
+                }
+            } else if local {
+                let options = if index == 0 {
+                    vec![
+                        ("Me", vec!["config", "--get", "user.email"]),
+                        ("Select User…", vec!["log", "--all", "--format=%aN <%aE>"]),
+                    ]
+                } else {
+                    vec![("Select File or Directory…", vec!["ls-files", "-z"])]
+                };
+                for (title, args) in options {
+                    let graph = graph.clone();
+                    let root = root.clone();
+                    let workspace = self.workspace.clone();
+                    menu=menu.entry(title,None,move|window,cx|{
+                        let root=root.clone();
+                        let args=args.iter().map(|arg|arg.to_string()).collect();
+                        let graph=graph.clone();
+                        let workspace=workspace.clone();
+                        window.spawn(cx,async move|cx|{
+                            let result=super::log_actions::execute(&root,args).await;
+                            let Ok(output)=result else {
+                                graph.update(cx,|this,cx|this.filter_warning("Git could not load filter values. Check the repository and Git identity.",cx)).log_err();
+                                return;
+                            };
+                            let mut values=BTreeSet::<SharedString>::new();
+                            if index==0{
+                                values.extend(output.lines().filter(|v|!v.is_empty()).map(|v|SharedString::from(v.to_owned())));
+                            }else{
+                                for path in output.split('\0').filter(|v|!v.is_empty()){
+                                    values.insert(path.to_owned().into());
+                                    for (slash,_) in path.match_indices('/'){values.insert(path[..slash].to_owned().into());}
+                                }
+                            }
+                            if values.is_empty(){
+                                graph.update(cx,|this,cx|this.filter_warning("No matching values in this repository.",cx)).log_err();
+                                return;
+                            }
+                            let values=values.into_iter().collect::<Vec<_>>();
+                            let Ok(pick)=cx.update(|window,cx|crate::picker_prompt::prompt(title,values.clone(),workspace,window,cx))else{return};
+                            if let Some(choice)=pick.await.and_then(|selected|values.get(selected)){
+                                let value=if index==0 {choice.rsplit_once('<').map(|(_,email)|email.trim_end_matches('>')).unwrap_or(choice)}else{choice};
+                                graph.update_in(cx,|this,window,cx|this.set_log_field(index,value,window,cx)).log_err();
+                            }
+                        }).detach();
+                    });
+                }
+            }
+            menu
+        });
+        self.set_context_menu(menu, position, None, window, cx);
+    }
+
+    fn sort_menu(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let graph = cx.weak_entity();
+        let menu = ContextMenu::build(window, cx, |mut menu, _, _| {
+            menu = menu.header("Sort Commits");
+            for (name, order) in [
+                ("Date", LogOrder::DateOrder),
+                ("Topology", LogOrder::TopoOrder),
+                ("Author Date", LogOrder::AuthorDateOrder),
+            ] {
+                let owner = graph.clone();
+                menu = menu.toggleable_entry_disabled_when(
+                    name,
+                    self.log_order == order,
+                    false,
+                    IconPosition::End,
+                    None,
+                    move |_, cx| {
+                        owner
+                            .update(cx, |this, cx| {
+                                this.log_order = order;
+                                this.invalidate_state(cx);
+                            })
+                            .log_err();
+                    },
+                );
+            }
+            menu
+        });
+        self.set_context_menu(menu, position, None, window, cx);
+    }
+
     fn reference_menu(
         &mut self,
         reference: SharedString,
@@ -386,6 +541,16 @@ impl GitGraph {
             .or_else(|| reference.strip_prefix("refs/tags/"))
             .unwrap_or(&reference)
             .to_owned();
+        let trusted = self
+            .get_repository(cx)
+            .filter(|repo| repo.read(cx).is_trusted());
+        let current = reference == "HEAD"
+            || trusted.as_ref().is_some_and(|repo| {
+                repo.read(cx)
+                    .branch
+                    .as_ref()
+                    .is_some_and(|head| head.ref_name == reference)
+            });
         let menu = ContextMenu::build(window, cx, |menu, _, _| {
             let filter = graph.clone();
             let target = reference.clone();
@@ -393,6 +558,9 @@ impl GitGraph {
             let base = reference.clone();
             let menu = menu
                 .header(name.clone())
+                .when(trusted.is_some(), |menu| {
+                    Self::extend_log_menu(menu, graph.clone(), reference.clone(), false, current)
+                })
                 .entry("Filter Log", None, move |_, cx| {
                     filter
                         .update(cx, |this, cx| this.filter_branch(Some(target.clone()), cx))
@@ -466,7 +634,6 @@ impl GitGraph {
                 let mut entries = branches
                     .iter()
                     .filter(|branch| branch.is_remote() == remote)
-                    .take(20)
                     .peekable();
                 if entries.peek().is_none() {
                     continue;
@@ -1006,16 +1173,11 @@ impl GitGraph {
                                     })
                                     .size(IconSize::XSmall),
                                 )
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    if let Some(view) = &mut this.dock {
-                                        view.expanded =
-                                            (view.expanded != Some(index)).then_some(index);
-                                        if view.expanded.is_some() {
-                                            view.fields[index].focus_handle(cx).focus(window, cx);
-                                        }
-                                        cx.notify();
-                                    }
-                                }))
+                                .on_click(cx.listener(
+                                    move |this, event: &ClickEvent, window, cx| {
+                                        this.filter_menu(index, event.position(), window, cx);
+                                    },
+                                ))
                         },
                     ))
                     .child(
@@ -1033,6 +1195,13 @@ impl GitGraph {
                             }
                             this.invalidate_state(cx);
                         })),
+                    )
+                    .child(
+                        IconButton::new("log-sort", IconName::ArrowDown10)
+                            .tooltip(Tooltip::text("Sort Commits"))
+                            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                                this.sort_menu(event.position(), window, cx)
+                            })),
                     )
                     .child(
                         IconButton::new("log-columns", IconName::Eye)
@@ -1061,6 +1230,7 @@ impl GitGraph {
                         )
                     }),
             )
+            .child(self.action_row(cx))
             .when_some(view.expanded, |bar, index| {
                 bar.child(
                     h_flex()

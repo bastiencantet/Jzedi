@@ -7795,6 +7795,7 @@ impl GitPanel {
             },
             CommitContextMenuSource::GitPanel,
             None,
+            None,
             self.focus_handle.clone(),
             Some(repository.downgrade()),
             self.workspace.clone(),
