@@ -1635,7 +1635,7 @@ mod tests {
         cx.run_until_parked();
         for (index, channel) in ["beta", "stable"].into_iter().enumerate() {
             cx.update(|cx| {
-                cx.update_global::<SettingsStore, _>(|store, cx| {
+                SettingsStore::update_global(cx, |store, cx| {
                     store
                         .set_user_settings(
                             &serde_json::json!({"update_channel":channel}).to_string(),
