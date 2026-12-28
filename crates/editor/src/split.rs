@@ -3780,11 +3780,23 @@ pub(super) mod tests {
         });
 
         let rhs = editor.read_with(cx, |editor, _| editor.rhs_editor().clone());
-        cx.update(|window, cx| rhs.focus_handle(cx).focus(window, cx));
+        rhs.update_in(cx, |editor, window, cx| {
+            editor.focus_handle(cx).focus(window, cx);
+            editor.change_selections(
+                crate::SelectionEffects::no_scroll(),
+                window,
+                cx,
+                |selections| selections.select_ranges([Point::zero()..Point::zero()]),
+            );
+        });
         cx.run_until_parked();
         assert!(cx.debug_bounds("split-diff-active-restore-hunk").is_none());
         cx.simulate_keystrokes("f7");
         cx.run_until_parked();
+        rhs.update_in(cx, |editor, _, cx| {
+            let snapshot = editor.display_snapshot(cx);
+            assert_eq!(editor.selections.newest::<Point>(&snapshot).head(), Point::new(2, 0));
+        });
         let active = cx
             .debug_bounds("split-diff-active-restore-hunk")
             .expect("F7 selects the first changed block");
